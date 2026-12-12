@@ -1,68 +1,40 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/lattice-mt-lockup-dark.svg">
-    <img src="docs/lattice-mt-lockup.svg" alt="Lattice-MT" width="500">
-  </picture>
+  <a href="https://huggingface.co/hachure-ai/Lattice-MT">
+    <img src="docs/lattice-mt-banner.svg" width="100%" alt="Lattice-MT — Joint multi-target prediction">
+  </a>
 </p>
 
 <p align="center">
-  <strong>A tabular foundation model for joint multi-target prediction</strong><br>
-  Many classification and regression targets, one feature table, one call
+  <strong>From Tabular Foundation Models to General-Purpose Predictive Systems</strong><br>
+  Nanjing University &amp; Lattice Team
 </p>
 
 <p align="center">
-  <a href="https://arxiv.org/abs/2612.02229"><img src="https://img.shields.io/badge/arXiv-2612.02229-b31b1b" alt="arXiv 2612.02229"></a>
-  <img src="https://img.shields.io/badge/python-3.11%2B-1f5b52" alt="Python 3.11+">
-  <img src="https://img.shields.io/badge/PyTorch-2.7%2B-1f5b52" alt="PyTorch 2.7+">
-  <img src="https://img.shields.io/badge/code-Apache--2.0-1f5b52" alt="Apache-2.0">
-  <img src="https://img.shields.io/badge/checkpoint-CC%20BY--NC%204.0-8a6d3b" alt="CC BY-NC 4.0">
+  <a href="#quick-start"><strong>Quick start</strong></a> &nbsp; · &nbsp;
+  <a href="https://huggingface.co/hachure-ai/Lattice-MT"><strong>Checkpoint</strong></a> &nbsp; · &nbsp;
+  <a href="#api">API</a> &nbsp; · &nbsp;
+  <a href="#target-groups">Target groups</a> &nbsp; · &nbsp;
+  <a href="#examples">Examples</a> &nbsp; · &nbsp;
+  <a href="https://arxiv.org/abs/2612.02229">Paper</a> &nbsp; · &nbsp;
+  <a href="#citation">Cite</a>
 </p>
 
-<p align="center">
-  <a href="https://arxiv.org/abs/2612.02229"><strong>Paper</strong></a> &nbsp;&middot;&nbsp;
-  <a href="https://huggingface.co/hachure-ai/Lattice-MT"><strong>Checkpoint</strong></a> &nbsp;&middot;&nbsp;
-  <a href="#quick-start">Quick start</a> &nbsp;&middot;&nbsp;
-  <a href="#api">API</a> &nbsp;&middot;&nbsp;
-  <a href="#target-groups">Target groups</a> &nbsp;&middot;&nbsp;
-  <a href="#citation">Citation</a> &nbsp;&middot;&nbsp;
-  <a href="https://github.com/hachure-ai/Lattice">Lattice (single-target)</a>
-</p>
+**Lattice-MT** predicts several columns from the same feature table. You can mix classification and regression targets in one call. Each group of targets shares computation, and the pretrained weights stay fixed.
 
-Lattice-MT predicts multiple targets from the same feature table in a single
-call, mixing classification and regression columns as needed. It shares
-computation across targets within each group and learns from the labeled rows
-you pass in context, with pretrained weights frozen. No per-target model, no
-fine-tuning, no separate preprocessing pipeline.
+For example, given 32 labeled rows, predict both a level and an amount for eight new rows.
 
-- **One table, many targets.** `predict(X_query)` returns a `(n_query, n_targets)`
-  matrix in the original target order, with labels in classification columns and
-  point predictions in regression columns.
-- **Shared inference.** Targets are partitioned into balanced groups, and each
-  group is predicted together instead of running a separate model per target,
-  which the technical report shows substantially reduces inference cost.
-- **No training loop.** `fit` prepares the labeled context only; weights are
-  never updated.
+| Target | Task | Prediction per row | Additional output |
+| --- | --- | --- | --- |
+| `level` | Classification | `high` or `low` | Probability of each class |
+| `amount` | Regression | A numeric estimate | Quantiles on the original scale |
 
-| Property | Value |
-| --- | --- |
-| Checkpoint | `lattice-mt.pt`, 18.0M parameters, FP32, 72.08 MB |
-| Target types | classification and regression, mixed in one call |
-| Target count | any number, partitioned by `group_size` |
-| Group sizes | `1`, `2`, `4`, `8` (default), `"all"` |
-| Ensemble | eight members, averaged per prediction |
-| Learning | in-context, frozen weights |
-| Devices | CPU and CUDA |
-
-For single-target classification or regression, use
-[Lattice](https://github.com/hachure-ai/Lattice) with `LatticeClassifier` and
-`LatticeRegressor`.
+For one target, see [Lattice](https://github.com/hachure-ai/Lattice) and its [interactive demo](https://huggingface.co/spaces/hachure-ai/lattice-tabular-prediction).
 
 ## Quick start
 
 ### Requirements
 
-Lattice-MT requires Python 3.11 or later and PyTorch 2.7 or later. Install the
-PyTorch build for your hardware first, then install the package.
+Use **Python 3.11+** and **PyTorch 2.7+**. Install the PyTorch build for your CPU or CUDA device first.
 
 ### Installation
 
@@ -72,16 +44,9 @@ cd Lattice-MT
 python -m pip install .
 ```
 
-For a development checkout, install in editable mode instead:
-
-```bash
-python -m pip install -e .
-```
-
 ### Predict two targets in one call
 
-Give `fit` a feature table and a target table for the same labeled rows. Then
-pass the feature columns for the query rows.
+The first 32 rows supply the context. The remaining eight contain only the features needed for prediction.
 
 ```python
 import numpy as np
@@ -103,38 +68,30 @@ model = LatticeMT(
 
 result = model.predict_multi_target(X_query)
 
-print(result.prediction.shape)             # (8, 2), original target order
-print(result.target_matrices[0].classes)   # class labels in probability-column order
-print(result.target_matrices[0].values)    # class probabilities, shape (8, 2)
-print(result.target_matrices[1].values)    # regression point predictions, shape (8, 1)
-print(result.quantiles["amount"].shape)    # quantile curve, shape (8, n_quantiles)
-print(result.metadata["group"])            # recipe selected by group_size
+print(result.prediction.shape)          # (8, 2)
+print(result.prediction[:3])            # level and amount for the first three rows
+print(result.target_matrices[0].classes)
+print(result.target_matrices[0].values[:3])
+print(result.quantiles["amount"].shape)
 ```
 
-With Hub access, the first `fit` downloads and caches the default checkpoint.
-If the checkpoint requires authentication, sign in with `hf auth login` or set
-`HF_TOKEN` with read access.
+The first `fit` downloads and caches the [checkpoint](#checkpoint). For a restricted Hub mirror, sign in with `hf auth login` or set `HF_TOKEN` with read access.
 
 ## Input and output contract
 
-- `target_types` follows the target column order. Pass one string, such as
-  `"classification"` or `"regression"`, when all targets have that type. Use an
-  object array or a pandas DataFrame for mixed targets.
-- Feature DataFrames must use the same column names and order for `fit` and
-  `predict`. For NumPy features, use `categorical_indices=[...]` to identify
-  categorical feature columns.
-- `predict(X_query)` returns a matrix of shape `(n_query, n_targets)` in the
-  original target order. Classification columns contain class labels and
-  regression columns contain point predictions.
-- `predict_multi_target(X_query)` also returns one `TargetMatrix` per target.
-  For classification, `classes` gives the order of the probability columns in
-  `values`; for regression, `values` is the point prediction and
-  `result.quantiles[target_name]` holds the predicted quantile curve on the
-  original target scale.
-- `result.metadata` records the selected recipe, the ensemble size and the
-  checkpoint SHA-256, which is useful for logging and reproducibility.
-- Set `device="cpu"` or `device="cuda:0"` to select the inference device
-  explicitly.
+Match the feature columns and their order across `fit` and prediction. For NumPy arrays, mark categorical features with `categorical_indices`. For mixed targets, use a pandas DataFrame or a NumPy object array. List `target_types` in target order, or pass a single string when every target has the same type.
+
+Use `model.predict(X_query)` for just the prediction matrix. Use `predict_multi_target` to inspect the full result.
+
+| Field in the example | Shape | Contents |
+| --- | --- | --- |
+| `result.prediction` | `(8, 2)` | Labels and point predictions in the original target order |
+| `result.target_matrices[0].classes` | Two labels | Class order for the probability columns |
+| `result.target_matrices[0].values` | `(8, 2)` | Probabilities for each level |
+| `result.target_matrices[1].values` | `(8, 1)` | Point estimates for each amount |
+| `result.quantiles["amount"]` | `(8, n_quantiles)` | Quantiles on the original scale |
+
+Record `result.metadata` to reproduce a run. It includes the selected recipe, ensemble size and checkpoint SHA-256.
 
 ## API
 
@@ -173,7 +130,7 @@ expected SHA-256 and the grouping seeds used by the ensemble.
 ## Target groups
 
 `group_size` caps the number of targets predicted together. The same checkpoint
-supports every setting; only the grouping and preprocessing recipe change.
+supports every setting. The grouping and preprocessing recipe change with the cap.
 
 | `group_size` | Targets per group | Effect |
 | --- | --- | --- |
@@ -187,6 +144,16 @@ targets into balanced groups up to the cap. Classification probabilities are
 aligned to the original class order before averaging, and regression outputs are
 averaged on the original target scales, so every output stays aligned with the
 target order you passed to `fit`.
+
+### Benchmark results
+
+[Table 8 of the technical report](https://arxiv.org/html/2612.02229v1#S4.SS3) reports the following results with `group_size=2`. The package defaults to `8`.
+
+| Task | Datasets | Metric | Score |
+| --- | ---: | --- | ---: |
+| Multi-dimensional classification | 25 | Hamming score ↑ | 83.36% |
+| Multi-dimensional classification | 25 | Macro-F1 ↑ | 65.87% |
+| Multi-target regression | 18 | aRRMSE ↓ | 0.5004 |
 
 ## Checkpoint
 
@@ -216,7 +183,7 @@ checkpoint used by each `group_size`.
 
 ## Development
 
-Install the package in editable mode, then run the unit tests:
+Install the package in editable mode and run the unit tests.
 
 ```bash
 python -m pip install -e .
@@ -232,7 +199,7 @@ include the real-weight CPU test, which is skipped otherwise.
 src/lattice_mt/    inference package: model, preprocessing, recipes
 examples/         runnable examples for quick start and target groups
 tests/            unit tests, including an optional real-weight CPU test
-docs/             logo assets
+docs/             brand assets
 ```
 
 ## Citation
