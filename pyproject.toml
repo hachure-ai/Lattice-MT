@@ -3,7 +3,7 @@ requires = ["hatchling>=1.26.1"]
 build-backend = "hatchling.build"
 
 [project]
-name = "lattice-mt"
+name = "hachure-lattice-mt"
 dynamic = ["version"]
 description = "A tabular foundation model for joint multi-target prediction"
 readme = "README.md"

@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://huggingface.co/hachure-ai/Lattice-MT">
-    <img src="docs/lattice-mt-banner.svg" width="100%" alt="Lattice-MT — Joint multi-target prediction">
+    <img src="https://raw.githubusercontent.com/hachure-ai/Lattice-MT/main/docs/lattice-mt-banner.svg" width="100%" alt="Lattice-MT — Joint multi-target prediction">
   </a>
 </p>
 
@@ -37,6 +37,16 @@ For one target, see [Lattice](https://github.com/hachure-ai/Lattice) and its [in
 Use **Python 3.11+** and **PyTorch 2.7+**. Install the PyTorch build for your CPU or CUDA device first.
 
 ### Installation
+
+```bash
+python -m pip install hachure-lattice-mt
+```
+
+The Python import remains `from lattice_mt import LatticeMT`. If you installed
+the former `lattice-mt` distribution from source, uninstall it before switching
+to `hachure-lattice-mt` because both provide the same module.
+
+To install from source instead, run the following commands.
 
 ```bash
 git clone https://github.com/hachure-ai/Lattice-MT.git
@@ -176,9 +186,9 @@ python examples/01_quickstart.py --checkpoint /path/to/lattice-mt.pt
 python examples/02_target_groups.py
 ```
 
-[`01_quickstart.py`](examples/01_quickstart.py) predicts two different target
+[`01_quickstart.py`](https://github.com/hachure-ai/Lattice-MT/blob/main/examples/01_quickstart.py) predicts two different target
 types from the same table and accepts `--device` and `--group-size`.
-[`02_target_groups.py`](examples/02_target_groups.py) prints the preset and
+[`02_target_groups.py`](https://github.com/hachure-ai/Lattice-MT/blob/main/examples/02_target_groups.py) prints the preset and
 checkpoint used by each `group_size`.
 
 ## Development
@@ -228,7 +238,7 @@ If you use Lattice-MT, cite the Lattice technical report.
 
 - The Lattice-MT code is licensed under Apache 2.0. Component licenses and
   attribution are listed in the repository.
-  [License](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+  [License](https://github.com/hachure-ai/Lattice-MT/blob/main/LICENSE) · [Third-party notices](https://github.com/hachure-ai/Lattice-MT/blob/main/THIRD_PARTY_NOTICES.md)
 - The pretrained checkpoint is distributed under CC BY-NC 4.0.
   [Hugging Face model card](https://huggingface.co/hachure-ai/Lattice-MT)
 
