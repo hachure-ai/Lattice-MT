@@ -24,7 +24,9 @@ jobs:
           python -m build
           python -m twine check --strict dist/*
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            test -f "dist/hachure_lattice_mt-${GITHUB_REF_NAME#v}-py3-none-any.whl"
+            # A separate vX.Y.Z-pypi tag can publish a previously tagged release.
+            version=${GITHUB_REF_NAME#v}
+            test -f "dist/hachure_lattice_mt-${version%-pypi}-py3-none-any.whl"
           fi
       - name: Test the installed wheel
         run: |
