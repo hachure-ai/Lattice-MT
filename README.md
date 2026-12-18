@@ -10,6 +10,10 @@
 </p>
 
 <p align="center">
+  <a href="https://colab.research.google.com/github/hachure-ai/Lattice-MT/blob/main/examples/quickstart.ipynb"><img src="https://img.shields.io/badge/Try_in_Colab-374151?logo=googlecolab&amp;logoColor=F9AB00" alt="Try in Colab"></a>
+</p>
+
+<p align="center">
   <a href="#quick-start"><strong>Quick start</strong></a> &nbsp; · &nbsp;
   <a href="https://huggingface.co/hachure-ai/Lattice-MT"><strong>Checkpoint</strong></a> &nbsp; · &nbsp;
   <a href="#api">API</a> &nbsp; · &nbsp;
@@ -180,6 +184,9 @@ when available and verifies the checkpoint's SHA-256 before loading.
 - Use `resolve_recipe(group_size)` to inspect the preset and expected checksum.
 
 ## Examples
+
+In the [interactive notebook](examples/quickstart.ipynb), predict iris species and petal
+width together, inspect one flower and compare two target group sizes on the same test set.
 
 ```bash
 python examples/01_quickstart.py --checkpoint /path/to/lattice-mt.pt
