@@ -15,7 +15,8 @@
 
 <p align="center">
   <a href="#quick-start"><strong>Quick start</strong></a> &nbsp; · &nbsp;
-  <a href="https://huggingface.co/hachure-ai/Lattice-MT"><strong>Checkpoint</strong></a> &nbsp; · &nbsp;
+  <a href="https://huggingface.co/hachure-ai/Lattice-MT">Hugging Face</a> &nbsp; · &nbsp;
+  <a href="https://modelscope.cn/models/hachure-ai/Lattice/tree/master/v1-mt">ModelScope</a> &nbsp; · &nbsp;
   <a href="#api">API</a> &nbsp; · &nbsp;
   <a href="#target-groups">Target groups</a> &nbsp; · &nbsp;
   <a href="#examples">Examples</a> &nbsp; · &nbsp;
@@ -89,7 +90,8 @@ print(result.target_matrices[0].values[:3])
 print(result.quantiles["amount"].shape)
 ```
 
-The first `fit` downloads and caches the [checkpoint](#checkpoint). For a restricted Hub mirror, sign in with `hf auth login` or set `HF_TOKEN` with read access.
+The first `fit` downloads and caches the [checkpoint](#checkpoint) from Hugging Face by default.
+For a restricted Hugging Face mirror, sign in with `hf auth login` or set `HF_TOKEN` with read access.
 
 ## Input and output contract
 
@@ -171,14 +173,13 @@ target order you passed to `fit`.
 
 ## Checkpoint
 
-The Hugging Face repository hosts `lattice-mt.pt`, the 18.0M-parameter FP32
-checkpoint used in the technical report. The checkpoint is 72.08 MB and
-`config.json` records its filename and SHA-256. The loader reads the manifest
-when available and verifies the checkpoint's SHA-256 before loading.
+[Hugging Face](https://huggingface.co/hachure-ai/Lattice-MT/tree/main) and
+[ModelScope](https://modelscope.cn/models/hachure-ai/Lattice/tree/master/v1-mt) host the same
+`lattice-mt.pt` checkpoint used in the technical report (18.0M parameters, FP32, 72.08 MB).
+`config.json` records its filename and SHA-256. The loader verifies the checkpoint's
+SHA-256 before loading.
 
-[Checkpoint files](https://huggingface.co/hachure-ai/Lattice-MT/tree/main)
-
-- For offline use, pass `model_path="/path/to/lattice-mt.pt"` to `LatticeMT`.
+- To use a local copy, pass `model_path="v1-mt/lattice-mt.pt"` to `LatticeMT`, adjusting the path to match where you saved the file.
 - Pass `revision` to pin a Hub commit or tag. Supply both `repo_id` and
   `revision` to use a mirror with the same checkpoint.
 - Use `resolve_recipe(group_size)` to inspect the preset and expected checksum.
