@@ -32,6 +32,7 @@ license-files = [
 [project.urls]
 Repository = "https://github.com/hachure-ai/Lattice-MT"
 Checkpoints = "https://huggingface.co/hachure-ai/Lattice-MT"
+ModelScope = "https://modelscope.cn/models/hachure-ai/Lattice/tree/master/v1-mt"
 Paper = "https://arxiv.org/abs/2612.02229"
 
 [tool.hatch.version]
