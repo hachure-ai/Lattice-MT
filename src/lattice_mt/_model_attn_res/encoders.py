@@ -109,6 +109,7 @@ class AttnResEncoder(nn.Module):
         train_size: Optional[int] = None,
         cached_kv: Optional[KVCacheEntry] = None,
         need_kv: bool = False,
+        fp16_attention: bool = False,
     ) -> tuple[Tensor, Tensor, Optional[Tensor], Optional[Tensor]]:
         hidden_states = (
             prefix_sum
@@ -126,6 +127,7 @@ class AttnResEncoder(nn.Module):
                 hidden_states,
                 cached_kv=cached_kv,
                 rope=self.rope,
+                fp16_attention=fp16_attention,
             )
         else:
             key_value_states = (
@@ -138,6 +140,7 @@ class AttnResEncoder(nn.Module):
                 key_value_states,
                 key_value_states,
                 rope=self.rope,
+                fp16_attention=fp16_attention,
                 need_kv=need_kv,
             )
 

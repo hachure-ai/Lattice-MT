@@ -179,6 +179,7 @@ def multi_head_attention_forward(
     q_norm: Optional[nn.Module] = None,
     k_norm: Optional[nn.Module] = None,
     need_kv: bool = False,
+    fp16_attention: bool = False,
 ) -> Union[Tensor, Tuple[Tensor, ...]]:
     """Multi-head attention with support for rotary position embeddings.
 
@@ -341,9 +342,19 @@ def multi_head_attention_forward(
         else:
             attn_mask = attn_mask + key_padding_mask
 
+    if fp16_attention:
+        # Keep projections, RoPE, normalization and logit scaling in FP32.
+        if ssmax_layer is not None:
+            q = ssmax_layer(q, k.size(-2))
+            ssmax_layer = None
+        q, k, v = q.half(), k.half(), v.half()
+
     attn_output = sdpa_with_flattened_batch(
         q, k, v, attn_mask, dropout_p, ssmax_layer=ssmax_layer
     )
+
+    if fp16_attention:
+        attn_output = attn_output.float()
 
     # Reshape and project output
     attn_output = attn_output.transpose(-3, -2).contiguous().view(*batch_shape, tgt_len, embed_dim)

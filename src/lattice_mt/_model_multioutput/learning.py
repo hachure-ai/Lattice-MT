@@ -83,23 +83,28 @@ class MultiOutputICLearning(nn.Module):
         )
 
     @staticmethod
-    def _local_pass(block: nn.Module, H: Tensor, Z: Tensor, target_mask: Tensor) -> tuple[Tensor, Tensor]:
+    def _local_pass(
+        block: nn.Module, H: Tensor, Z: Tensor, target_mask: Tensor, *, unpadded: bool = False,
+        fp16_ffn: bool = False,
+    ) -> tuple[Tensor, Tensor]:
         """Update the shared row state and target tokens inside each row."""
         bus = H.unsqueeze(2)
         B, N, bus_count, width = bus.shape
         target_count = Z.shape[2]
         tokens = torch.cat((bus, Z), dim=2).reshape(B * N, bus_count + target_count, width)
-        padding = torch.cat(
-            (
-                torch.zeros(B, bus_count, dtype=torch.bool, device=H.device),
-                ~target_mask,
-            ),
-            dim=-1,
-        )
-        padding = padding[:, None, :].expand(B, N, bus_count + target_count).reshape(
-            B * N, bus_count + target_count
-        )
-        tokens = block(tokens, key_padding_mask=padding, rope=None)
+        padding = None
+        if not unpadded:
+            padding = torch.cat(
+                (
+                    torch.zeros(B, bus_count, dtype=torch.bool, device=H.device),
+                    ~target_mask,
+                ),
+                dim=-1,
+            )
+            padding = padding[:, None, :].expand(B, N, bus_count + target_count).reshape(
+                B * N, bus_count + target_count
+            )
+        tokens = block(tokens, key_padding_mask=padding, rope=None, fp16_ffn=fp16_ffn)
         tokens = tokens.reshape(B, N, bus_count + target_count, width)
         bus_out = tokens[:, :, 0]
         return bus_out, tokens[:, :, bus_count:].masked_fill(
@@ -153,6 +158,30 @@ class MultiOutputICLearning(nn.Module):
             "regression_quantiles": self.regression_decoder(query_targets),
         }
 
+    def _support_kv(self, block, prefix_sum: Tensor, block_residual: Tensor) -> KVCacheEntry:
+        """Project the last layer's normalized support input, as in _forward_layer."""
+        if block.self_attention_res is not None:
+            prefix_sum = block.self_attention_res(prefix_sum, block_residual)
+        x = block.norm1(prefix_sum)
+        attn = block.attn
+        width = attn.embed_dim
+        bias = attn.in_proj_bias[width:] if attn.in_proj_bias is not None else None
+        kv = nn.functional.linear(x, attn.in_proj_weight[width:], bias)
+        heads = (attn.num_heads, width // attn.num_heads)
+        k, v = (t.contiguous().unflatten(-1, heads).transpose(-3, -2) for t in kv.chunk(2, dim=-1))
+        if self.cross_row.rope is not None:
+            k = self.cross_row.rope.rotate_queries_or_keys(k)
+        if attn.k_norm is not None:
+            k = attn.k_norm(k)
+        return KVCacheEntry(key=k, value=v)
+
+    def regression_mean(self, targets: Tensor) -> Tensor:
+        """Mean over the output axis of the affine quantile head, before decoding."""
+        hidden, activation, output = self.regression_decoder
+        weight = output.weight.mean(dim=0, keepdim=True)
+        bias = output.bias.mean().reshape(1) if output.bias is not None else None
+        return nn.functional.linear(activation(hidden(targets)), weight, bias)
+
     def forward_with_cache(
         self,
         H: Tensor,
@@ -163,17 +192,29 @@ class MultiOutputICLearning(nn.Module):
         *,
         use_cache: bool = False,
         store_cache: bool = True,
-    ) -> Tensor:
+        cache_only: bool = False,
+        unpadded: bool = False,
+        mixed_precision: bool = False,
+    ) -> Tensor | None:
         """Alternate cached cross-row attention with within-row target interaction."""
         if use_cache == store_cache:
             raise ValueError("Exactly one of use_cache or store_cache must be True.")
         if store_cache and train_size is None:
             raise ValueError("train_size is required when storing an ICL cache.")
+        if cache_only and (not store_cache or train_size != H.size(1)):
+            raise ValueError("cache_only requires a support-only cache build.")
 
         prefix_sum = H
         block_residual = empty_block_residual(H)
 
         for layer_idx, block in enumerate(self.cross_row.blocks):
+            if cache_only and layer_idx == len(self.cross_row.blocks) - 1:
+                # No later support layer consumes the attention or local outputs.
+                kv = self._support_kv(block, prefix_sum, block_residual)
+                if mixed_precision:
+                    kv = KVCacheEntry(key=kv.key.half(), value=kv.value.half())
+                icl_cache.kv[layer_idx] = kv
+                return None
             cached_kv = icl_cache.kv[layer_idx] if use_cache else None
             prefix_sum, block_residual, key_projection, value_projection = (
                 self.cross_row._forward_layer(
@@ -184,6 +225,7 @@ class MultiOutputICLearning(nn.Module):
                     train_size=train_size if store_cache else None,
                     cached_kv=cached_kv,
                     need_kv=store_cache,
+                    fp16_attention=mixed_precision,
                 )
             )
             if store_cache:
@@ -192,7 +234,8 @@ class MultiOutputICLearning(nn.Module):
                 )
 
             prefix_sum, Z = self._local_pass(
-                self.local_blocks[layer_idx], prefix_sum, Z, target_mask
+                self.local_blocks[layer_idx], prefix_sum, Z, target_mask,
+                unpadded=unpadded, fp16_ffn=mixed_precision,
             )
 
         return self.target_ln(Z)

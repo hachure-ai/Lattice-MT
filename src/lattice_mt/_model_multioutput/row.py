@@ -168,9 +168,11 @@ class MultiOutputInterleavedRowInteraction(nn.Module):
         col_cache.kv[index] = KVCacheEntry.concat(entries, dim=entries[0].key.dim() - 4)
 
     def _row_block(
-        self, index: int, tokens: Tensor, key_mask: Optional[Tensor]
+        self, index: int, tokens: Tensor, key_mask: Optional[Tensor], fp16_attention: bool = False
     ) -> Tensor:
-        return self.row_blocks[index](tokens, key_padding_mask=key_mask, rope=self.rope)
+        return self.row_blocks[index](
+            tokens, key_padding_mask=key_mask, rope=self.rope, fp16_attention=fp16_attention
+        )
 
     def _row_block_final(
         self,
@@ -178,6 +180,7 @@ class MultiOutputInterleavedRowInteraction(nn.Module):
         queries: Tensor,
         memory: Tensor,
         key_mask: Optional[Tensor],
+        fp16_attention: bool = False,
     ) -> Tensor:
         # The readout stays position-free: its queries are [class, target] while
         # the memory is [class, feature, target], so arange positions would put
@@ -189,6 +192,7 @@ class MultiOutputInterleavedRowInteraction(nn.Module):
             v=memory,
             key_padding_mask=key_mask,
             rope=None,
+            fp16_attention=fp16_attention,
         )
 
     def _round(
@@ -202,17 +206,29 @@ class MultiOutputInterleavedRowInteraction(nn.Module):
         col_cache: Optional[KVCache] = None,
         use_cache: bool = False,
         store_cache: bool = False,
+        first_column: Optional[Tensor] = None,
+        reuse_column: bool = False,
+        fp16_attention: bool = False,
     ) -> tuple[Tensor, Tensor, Tensor]:
-        features = self._column_pass(
-            features,
-            train_size,
-            index,
-            col_cache=col_cache,
-            use_cache=use_cache,
-            store_cache=store_cache,
-        )
+        if index == 0 and reuse_column:
+            features = first_column
+        else:
+            features = self._column_pass(
+                features,
+                train_size,
+                index,
+                col_cache=col_cache,
+                use_cache=use_cache,
+                store_cache=store_cache,
+            )
+            if index == 0 and first_column is not None:
+                first_column.copy_(features)
+        # A shared first column pass ends here. Every row block receives
+        # its own target tokens and produces independent feature states.
+        if features.size(0) != cls.size(0):
+            features = features.expand(cls.size(0), -1, -1, -1)
         tokens = torch.cat((cls, features, targets), dim=2)
-        tokens = self._row_block(index, tokens, key_mask)
+        tokens = self._row_block(index, tokens, key_mask, fp16_attention)
         feature_end = self.num_cls + features.shape[2]
         return (
             tokens[..., : self.num_cls, :],
@@ -231,6 +247,7 @@ class MultiOutputInterleavedRowInteraction(nn.Module):
         col_cache: Optional[KVCache] = None,
         use_cache: bool = False,
         store_cache: bool = False,
+        fp16_attention: bool = False,
     ) -> Tensor:
         features = self._column_pass(
             features,
@@ -240,9 +257,11 @@ class MultiOutputInterleavedRowInteraction(nn.Module):
             use_cache=use_cache,
             store_cache=store_cache,
         )
+        if features.size(0) != cls.size(0):
+            features = features.expand(cls.size(0), -1, -1, -1)
         memory = torch.cat((cls, features, targets), dim=2)
         queries = torch.cat((cls, targets), dim=2)
-        return self._row_block_final(index, queries, memory, key_mask)
+        return self._row_block_final(index, queries, memory, key_mask, fp16_attention)
 
     def forward(
         self,
@@ -291,7 +310,7 @@ class MultiOutputInterleavedRowInteraction(nn.Module):
 
     def forward_with_cache(
         self,
-        embeddings: Tensor,
+        embeddings: Optional[Tensor],
         target_tokens: Tensor,
         target_mask: Tensor,
         col_cache: KVCache,
@@ -301,6 +320,9 @@ class MultiOutputInterleavedRowInteraction(nn.Module):
         use_cache: bool = False,
         store_cache: bool = True,
         support_chunk_size: Optional[int] = None,
+        first_column: Optional[Tensor] = None,
+        unpadded: bool = False,
+        fp16_attention: bool = False,
     ) -> tuple[Tensor, Tensor]:
         """Run interleaved rounds with support-side column K/V reuse.
 
@@ -317,27 +339,30 @@ class MultiOutputInterleavedRowInteraction(nn.Module):
         if support_chunk_size is not None and support_chunk_size < 1:
             raise ValueError("support_chunk_size must be positive when provided.")
 
-        B, N, _HC, _E = embeddings.shape
-        features = embeddings[:, :, self.num_cls :, :]
+        B, N = target_tokens.shape[:2]
+        reuse_column = embeddings is None
+        features = first_column if reuse_column else embeddings[:, :, self.num_cls :, :]
         cls = self.cls_tokens.to(features).expand(B, N, self.num_cls, self.embed_dim)
         targets = target_tokens
 
         feature_count = features.shape[2]
         target_count = targets.shape[2]
-        if d is None:
-            feature_padding = torch.zeros(B, feature_count, dtype=torch.bool, device=features.device)
-        else:
-            indices = torch.arange(feature_count, device=features.device).view(1, feature_count)
-            feature_padding = indices >= d.clamp(max=feature_count).view(B, 1)
-        token_padding = torch.cat(
-            (
-                torch.zeros(B, self.num_cls, dtype=torch.bool, device=features.device),
-                feature_padding,
-                ~target_mask,
-            ),
-            dim=-1,
-        )
-        key_mask = token_padding[:, None, :].expand(B, N, self.num_cls + feature_count + target_count)
+        key_mask = None
+        if not unpadded or d is not None:
+            if d is None:
+                feature_padding = torch.zeros(B, feature_count, dtype=torch.bool, device=features.device)
+            else:
+                indices = torch.arange(feature_count, device=features.device).view(1, feature_count)
+                feature_padding = indices >= d.clamp(max=feature_count).view(B, 1)
+            token_padding = torch.cat(
+                (
+                    torch.zeros(B, self.num_cls, dtype=torch.bool, device=features.device),
+                    feature_padding,
+                    ~target_mask,
+                ),
+                dim=-1,
+            )
+            key_mask = token_padding[:, None, :].expand(B, N, self.num_cls + feature_count + target_count)
 
         budget = getattr(self, "inference_max_batch_cells", 0)
         if store_cache and budget > 0:
@@ -355,6 +380,9 @@ class MultiOutputInterleavedRowInteraction(nn.Module):
                 col_cache=col_cache,
                 train_size=train_size,
                 chunk_size=support_chunk_size,
+                first_column=first_column,
+                reuse_column=reuse_column,
+                fp16_attention=fp16_attention,
             )
 
         last = len(self.col_blocks) - 1
@@ -371,6 +399,9 @@ class MultiOutputInterleavedRowInteraction(nn.Module):
                 col_cache=col_cache,
                 use_cache=use_cache,
                 store_cache=store_cache,
+                first_column=first_column,
+                reuse_column=reuse_column,
+                fp16_attention=fp16_attention,
             )
 
         output = self._final_round(
@@ -383,6 +414,7 @@ class MultiOutputInterleavedRowInteraction(nn.Module):
             col_cache=col_cache,
             use_cache=use_cache,
             store_cache=store_cache,
+            fp16_attention=fp16_attention,
         )
         output = self.out_ln(output)
         cls_out = output[..., : self.num_cls, :].flatten(-2)
@@ -397,10 +429,13 @@ class MultiOutputInterleavedRowInteraction(nn.Module):
         features: Tensor,
         targets: Tensor,
         target_mask: Tensor,
-        key_mask: Tensor,
+        key_mask: Optional[Tensor],
         col_cache: KVCache,
         train_size: int,
         chunk_size: int,
+        first_column: Optional[Tensor],
+        reuse_column: bool,
+        fp16_attention: bool = False,
     ) -> tuple[Tensor, Tensor]:
         """Build a full-support cache while chunking row-local work.
 
@@ -411,25 +446,33 @@ class MultiOutputInterleavedRowInteraction(nn.Module):
         support chunk at a time therefore preserves the exact full-context
         result while avoiding a ``(support, features, ff_dim)`` activation.
         """
-        B, N, _feature_count, _width = features.shape
+        B, N = targets.shape[:2]
         cls = cls.clone()  # ``expand`` creates overlapping row views.
         targets = targets.clone()
         last = len(self.col_blocks) - 1
 
         for index in range(last):
-            self._prepare_column_cache(features, col_cache, index, train_size)
+            if index or not reuse_column:
+                self._prepare_column_cache(features, col_cache, index, train_size)
+            source = features
+            if source.size(0) != B or (index == 0 and reuse_column):
+                # Keep the shared input read-only while writing each lane's rows.
+                features = source.new_empty((B, *source.shape[1:]))
             for start in range(0, N, chunk_size):
                 end = min(start + chunk_size, N)
                 cls_chunk, feature_chunk, target_chunk = self._round(
                     index,
                     cls[:, start:end],
-                    features[:, start:end],
+                    source[:, start:end],
                     targets[:, start:end],
-                    key_mask[:, start:end],
+                    None if key_mask is None else key_mask[:, start:end],
                     train_size,
                     col_cache=col_cache,
                     use_cache=True,
                     store_cache=False,
+                    first_column=None if first_column is None else first_column[:, start:end],
+                    reuse_column=reuse_column,
+                    fp16_attention=fp16_attention,
                 )
                 cls[:, start:end] = cls_chunk
                 features[:, start:end] = feature_chunk
@@ -447,11 +490,12 @@ class MultiOutputInterleavedRowInteraction(nn.Module):
                 cls[:, start:end],
                 features[:, start:end],
                 targets[:, start:end],
-                key_mask[:, start:end],
+                None if key_mask is None else key_mask[:, start:end],
                 train_size,
                 col_cache=col_cache,
                 use_cache=True,
                 store_cache=False,
+                fp16_attention=fp16_attention,
             )
             output = self.out_ln(output)
             cls_out[:, start:end] = output[..., : self.num_cls, :].flatten(-2)

@@ -9,7 +9,7 @@ from .inference_inputs import host_outputs
 
 
 def predict_member(estimator, query, order, codes, *, query_chunk_size=256,
-                   support_chunk_size=256, max_batch_cells=262144):
+                   support_chunk_size=256, max_batch_cells=262144, options=None):
     """Return predictions and quantiles in logical target order.
 
     ``query`` has already undergone this member's train-fitted preprocessing.
@@ -60,12 +60,12 @@ def predict_member(estimator, query, order, codes, *, query_chunk_size=256,
             support = torch.from_numpy(e.X_support_[None]).to(e.device_)
             model.forward_with_cache(X_train=support, Y_train=y, target_mask=mask,
                 target_types=kinds, target_num_classes=counts, cat_mask=cats,
-                inference_config=cfg, use_cache=False, store_cache=True, **selected)
+                inference_config=cfg, use_cache=False, store_cache=True, options=options, **selected)
             del support
             for start in range(0, len(query), step):
                 x = torch.from_numpy(np.asarray(query[None, start:start + step], dtype=np.float32)).to(e.device_)
                 raw = model.forward_with_cache(X_test=x, cat_mask=cats, inference_config=cfg,
-                    use_cache=True, store_cache=False, **selected)
+                    use_cache=True, store_cache=False, options=options, **selected)
                 host = host_outputs(raw)
                 for slot, j in enumerate(order):
                     if e.target_types_[j] == 1:
@@ -74,6 +74,9 @@ def predict_member(estimator, query, order, codes, *, query_chunk_size=256,
                         else:
                             value = raw["classification_logits"][0, :, slot].softmax(-1)
                             value = value[:, :e.target_num_classes_[j]].float().cpu().numpy()
+                    elif "regression_mean" in raw:
+                        mean = raw["regression_mean"][0, :, slot].float().cpu().numpy()
+                        value = e.target_encoders_[j].inverse_transform(mean)
                     else:
                         quant = np.sort(host["regression_quantiles"][:, slot] if host is not None else
                             raw["regression_quantiles"][0, :, slot].float().cpu().numpy(), axis=-1)

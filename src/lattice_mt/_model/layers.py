@@ -192,6 +192,7 @@ class MultiheadAttention(nn.MultiheadAttention):
         attn_mask: Optional[Tensor | int] = None,
         rope: Optional[RotaryEmbedding] = None,
         need_kv: bool = False,
+        fp16_attention: bool = False,
     ) -> Union[Tensor, Tuple[Tensor, ...]]:
         """Compute multi-head attention.
 
@@ -280,6 +281,7 @@ class MultiheadAttention(nn.MultiheadAttention):
             q_norm=self.q_norm,
             k_norm=self.k_norm,
             need_kv=need_kv,
+            fp16_attention=fp16_attention,
         )
 
 
@@ -423,6 +425,8 @@ class MultiheadAttentionBlock(nn.TransformerEncoderLayer):
         train_size: Optional[int] = None,
         rope: Optional[RotaryEmbedding] = None,
         need_kv: bool = False,
+        fp16_attention: bool = False,
+        fp16_ffn: bool = False,
     ) -> Union[Tensor, Tuple[Tensor, ...]]:
         """Process input through attention.
 
@@ -495,7 +499,8 @@ class MultiheadAttentionBlock(nn.TransformerEncoderLayer):
             q_normed = self.norm1(q)
             if use_cache:
                 attn = self._attn_block(
-                    q_normed, cached_kv=cached_kv, key_padding_mask=key_padding_mask, attn_mask=attn_mask, rope=rope
+                    q_normed, cached_kv=cached_kv, key_padding_mask=key_padding_mask, attn_mask=attn_mask, rope=rope,
+                    fp16_attention=fp16_attention,
                 )
             else:
                 if train_size is None:
@@ -512,6 +517,7 @@ class MultiheadAttentionBlock(nn.TransformerEncoderLayer):
                     attn_mask=attn_mask,
                     rope=rope,
                     need_kv=need_kv,
+                    fp16_attention=fp16_attention,
                 )
 
                 if need_kv and isinstance(attn_result, tuple):
@@ -520,16 +526,18 @@ class MultiheadAttentionBlock(nn.TransformerEncoderLayer):
                     attn = attn_result
 
             x = q + self.post_attn_norm(attn)
-            x = x + self.post_ff_norm(self._ff_block(self.norm2(x)))
+            x = x + self.post_ff_norm(self._ff_block(self.norm2(x), fp16_ffn))
         else:
             # Post-norm: attention first, then normalize
             if use_cache:
                 attn = self._attn_block(
-                    q, cached_kv=cached_kv, key_padding_mask=key_padding_mask, attn_mask=attn_mask, rope=rope
+                    q, cached_kv=cached_kv, key_padding_mask=key_padding_mask, attn_mask=attn_mask, rope=rope,
+                    fp16_attention=fp16_attention,
                 )
             else:
                 attn_result = self._attn_block(
                     q, k, v, key_padding_mask=key_padding_mask, attn_mask=attn_mask, rope=rope, need_kv=need_kv,
+                    fp16_attention=fp16_attention,
                 )
 
                 if need_kv and isinstance(attn_result, tuple):
@@ -538,7 +546,7 @@ class MultiheadAttentionBlock(nn.TransformerEncoderLayer):
                     attn = attn_result
 
             x = self.norm1(q + attn)
-            x = self.norm2(x + self._ff_block(x))
+            x = self.norm2(x + self._ff_block(x, fp16_ffn))
 
         if need_kv and k_proj is not None:
             return x, k_proj, v_proj
@@ -555,6 +563,7 @@ class MultiheadAttentionBlock(nn.TransformerEncoderLayer):
         attn_mask: Optional[Tensor] = None,
         rope: Optional[RotaryEmbedding] = None,
         need_kv: bool = False,
+        fp16_attention: bool = False,
     ) -> Union[Tensor, Tuple[Tensor, ...]]:
         result = self.attn(
             q,
@@ -565,13 +574,20 @@ class MultiheadAttentionBlock(nn.TransformerEncoderLayer):
             attn_mask=attn_mask,
             rope=rope,
             need_kv=need_kv,
+            fp16_attention=fp16_attention,
         )
         if need_kv and isinstance(result, tuple):
             attn, k_proj, v_proj = result
             return self.dropout1(attn), k_proj, v_proj
         return self.dropout1(result)
 
-    def _ff_block(self, x: Tensor) -> Tensor:
+    def _ff_block(self, x: Tensor, fp16: bool = False) -> Tensor:
+        if fp16:
+            with torch.autocast("cuda", dtype=torch.float16):
+                return self._feed_forward(x).float()
+        return self._feed_forward(x)
+
+    def _feed_forward(self, x: Tensor) -> Tensor:
         if self.ffn_impl == "swiglu":
             return self.ffn(x)
         x = self.linear2(self.dropout(self.activation(self.linear1(x))))

@@ -2,6 +2,7 @@
 
 import copy
 import math
+from itertools import repeat
 from numbers import Integral
 
 import numpy as np
@@ -9,7 +10,8 @@ import torch
 from sklearn.base import BaseEstimator
 from sklearn.utils.validation import check_is_fitted
 
-from .adaptive_batching import Job, predict_jobs
+from lattice_mt._model_multioutput.model import ColumnPrefix
+from .adaptive_batching import Job, predict_members
 from .lattice_preprocessing.catalog import load_checkpoint_path, resolve_recipe
 from .lattice_preprocessing.member_features import MemberFeatures
 from .member_inference import predict_member
@@ -40,12 +42,37 @@ def _class_views(support, members):
     return labels, mappings
 
 
+def _mixed_precision_allowed(support):
+    """Use one decision for all members, targets and chunks of the same fit."""
+    labels = support.Y_support_
+    rows = len(labels)
+    if rows < 128:
+        return False
+    classification = support.target_types_ == CLASSIFICATION_TARGET
+    if not classification.any():
+        return True
+    binary = classification & (support.target_num_classes_ <= 2)
+    if rows < 2048 or (binary.any() and rows < 4096):
+        return False
+    for target in np.flatnonzero(binary):
+        positives = np.count_nonzero(labels[:, target])
+        if min(positives, rows - positives) < 128:
+            return False
+    return True
+
+
 class LatticeMT(BaseEstimator):
     """Predict tabular classification and regression targets jointly in context.
 
     Each of eight balanced rounds covers every target. The checkpoint and
     group_size select a frozen preprocessing recipe. Fit prepares the labeled
     context without updating network weights.
+
+    CUDA inference with group_size=8 automatically uses batched execution
+    and selective FP16 where eligible. Set mixed_precision=False to keep
+    computation in FP32 while retaining the other CUDA optimizations.
+    Rounding can change probabilities, labels, regression estimates and quantiles.
+    Predicting points can differ slightly from averaging the full quantiles.
     """
 
     def __init__(
@@ -59,6 +86,7 @@ class LatticeMT(BaseEstimator):
         model_path=None,
         repo_id=None,
         revision=None,
+        mixed_precision=True,
     ):
         self.target_types = target_types
         self.group_size = group_size
@@ -68,12 +96,19 @@ class LatticeMT(BaseEstimator):
         self.model_path = model_path
         self.repo_id = repo_id
         self.revision = revision
+        self.mixed_precision = mixed_precision
+
+    def _use_g8_path(self, spec):
+        if not isinstance(self.mixed_precision, bool):
+            raise ValueError("mixed_precision must be a boolean")
+        return spec["group"] == "g8"
 
     def fit(self, X, y):
         """Prepare a labeled context. Targets follow the column order of y."""
         if np.ndim(X) != 2 or not np.shape(X)[1]:
             raise ValueError("X must be a nonempty 2D feature table")
         recipe = resolve_recipe(self.group_size)
+        fast_load = self._use_g8_path(recipe)
         path = load_checkpoint_path(
             recipe, model_path=self.model_path, repo_id=self.repo_id, revision=self.revision
         )
@@ -85,6 +120,7 @@ class LatticeMT(BaseEstimator):
             target_names=self.target_names,
             device=self.device,
             categorical_indices=self.categorical_indices,
+            fast_load=fast_load,
         ).fit(X_fit, Y_fit)
 
         self._recipe_ = recipe
@@ -96,7 +132,10 @@ class LatticeMT(BaseEstimator):
         return self
 
     def predict_multi_target(self, X, *, group_size=None, query_chunk_size=None):
-        """Return predictions, per-target matrices and regression quantiles."""
+        """Return predictions, per-target matrices and full regression quantiles."""
+        return self._predict(X, group_size, query_chunk_size, points_only=False)
+
+    def _predict(self, X, group_size, query_chunk_size, *, points_only):
         check_is_fitted(self, "_support_")
         if np.ndim(X) != 2 or np.shape(X)[1] != self.n_features_in_ or not len(X):
             raise ValueError("Expected one or more query rows matching the fitted feature width")
@@ -114,6 +153,8 @@ class LatticeMT(BaseEstimator):
             raise ValueError("query_chunk_size must be a positive integer")
         members = settings["ensemble_members"]
         support = self._support_
+        fast = self._use_g8_path(spec) and support.device_.type == "cuda"
+        mixed = fast and self.mixed_precision and _mixed_precision_allowed(support)
         features = MemberFeatures(
             self._X_fit_, X, support.categorical_indices, threshold=recipe["threshold"], width=recipe["width"]
         )
@@ -128,36 +169,51 @@ class LatticeMT(BaseEstimator):
         order_rng = np.random.default_rng(settings["within_group_seed"])
         totals, quantiles = {}, {}
 
-        for member, (X_support, query, mask) in enumerate(features.prepare(spec["third_id"], members=members)):
-            view = copy.copy(support)
-            view.X_support_, view.categorical_mask_ = X_support, mask
-            if target_views is not None:
-                view.Y_support_ = target_views[0][member]
-            groups = np.array_split(group_rng.permutation(support.n_targets_), group_count)
-            orders = [tuple(map(int, order_rng.permutation(sorted(group)))) for group in groups]
-            codes = support._random_code_kwargs(member)
-            jobs = [Job(view, query, order, codes) for order in sorted(orders, key=lambda o: (len(o), o))]
-            results = predict_jobs(
-                jobs,
-                fallback=predict_member,
-                batch_size=settings["member_batch_size"],
-                query_chunk_size=query_chunk_size,
-                support_chunk_size=settings["support_chunk_size"],
-                max_batch_cells=settings["max_batch_cells"],
-            )
-            for values, member_quantiles in results:
-                for target, value in values.items():
-                    if target_views is not None and target in target_views[1][member]:
-                        value = value[:, target_views[1][member][target]]
-                    if member == 0:
-                        totals[target] = value.astype(np.float64)
-                    else:
-                        totals[target] += value
-                for target, value in member_quantiles.items():
-                    if member == 0:
-                        quantiles[target] = value.astype(np.float64)
-                    else:
-                        quantiles[target] += value
+        def member_jobs():
+            views = features.prepare(spec["third_id"], members=members)
+            prefix = None
+            if fast and spec["third_id"] == "c20m0s0p0":
+                # Fixed columns, no member-dependent signs. Reuse the very
+                # same arrays so the batcher can verify identity before sharing.
+                fixed = next(iter(views))
+                views = repeat(fixed, members)
+                model = support.model_
+                if not model.col_embedder.target_aware and len(model.row_interactor.col_blocks) > 1:
+                    prefix = ColumnPrefix(model, *fixed)
+            for member, (X_support, query, mask) in enumerate(views):
+                view = copy.copy(support)
+                view.X_support_, view.categorical_mask_ = X_support, mask
+                if target_views is not None:
+                    view.Y_support_ = target_views[0][member]
+                groups = np.array_split(group_rng.permutation(support.n_targets_), group_count)
+                orders = [tuple(map(int, order_rng.permutation(sorted(group)))) for group in groups]
+                codes = support._random_code_kwargs(member)
+                orders.sort(key=lambda o: (len(o), o))
+                yield member, [Job(view, query, order, codes, prefix, mixed) for order in orders]
+
+        results = predict_members(
+            member_jobs(),
+            fast=fast,
+            points_only=fast and points_only,
+            fallback=predict_member,
+            batch_size=settings["member_batch_size"],
+            query_chunk_size=query_chunk_size,
+            support_chunk_size=settings["support_chunk_size"],
+            max_batch_cells=settings["max_batch_cells"],
+        )
+        for member, (values, member_quantiles) in results:
+            for target, value in values.items():
+                if target_views is not None and target in target_views[1][member]:
+                    value = value[:, target_views[1][member][target]]
+                if member == 0:
+                    totals[target] = value.astype(np.float64)
+                else:
+                    totals[target] += value
+            for target, value in member_quantiles.items():
+                if member == 0:
+                    quantiles[target] = value.astype(np.float64)
+                else:
+                    quantiles[target] += value
 
         values = [totals[target] / members for target in range(support.n_targets_)]
         quantiles = {target: value / members for target, value in quantiles.items()}
@@ -184,4 +240,4 @@ class LatticeMT(BaseEstimator):
 
     def predict(self, X, *, group_size=None, query_chunk_size=None):
         """Return a matrix of labels and point predictions."""
-        return self.predict_multi_target(X, group_size=group_size, query_chunk_size=query_chunk_size).prediction
+        return self._predict(X, group_size, query_chunk_size, points_only=True).prediction
