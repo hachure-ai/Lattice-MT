@@ -1,5 +1,4 @@
 """Batch compatible target groups and retain their support K/V during each query."""
-import math
 from dataclasses import dataclass, field
 from itertools import islice
 
@@ -7,6 +6,8 @@ import numpy as np
 import torch
 
 from lattice_mt._model_multioutput.model import BatchOptions, ColumnPrefix
+from .inference_context import cached_inference
+from .multi_output_inference import inverse_regression
 
 
 # The feature-cell limit alone misses the per-row K/V cost of long, narrow inputs.
@@ -163,10 +164,7 @@ def _batch_options(jobs, kinds, points_only):
 
 
 def _run(jobs, query_chunk_size, support_chunk_size, max_batch_cells, fast=False, points_only=False, stats=None):
-    from lattice_mt._model.inference_config import InferenceConfig
     e, model = jobs[0].engine, jobs[0].engine.model_
-    if getattr(model, '_multi_output_cache_busy', False):
-        raise RuntimeError('Concurrent inference on one estimator is unsupported')
     if model.training or next(model.parameters()).dtype != torch.float32 or next(model.parameters()).device != e.device_:
         raise ValueError('Batch inference requires an eval-mode FP32 model on the support device')
     B, T = len(jobs), len(jobs[0].order)
@@ -177,7 +175,7 @@ def _run(jobs, query_chunk_size, support_chunk_size, max_batch_cells, fast=False
             raise ValueError('Codes must cover the full logical target domain')
     device = e.device_
     tensor = lambda a: torch.as_tensor(np.asarray(a), device=device)
-    codes = {k: torch.cat([j.codes[k][:, list(j.order)].to(device) for j in jobs]) for k in jobs[0].codes}
+    codes = {k: torch.cat([j.codes[k][:, list(j.order)] for j in jobs]).to(device) for k in jobs[0].codes}
     kinds = np.stack([j.engine.target_types_[list(j.order)] for j in jobs])
     options = _batch_options(jobs, kinds, points_only) if fast else None
     kinds = tensor(kinds)
@@ -190,24 +188,9 @@ def _run(jobs, query_chunk_size, support_chunk_size, max_batch_cells, fast=False
 
     cats = features([j.engine.categorical_mask_ for j in jobs])
     mask = torch.ones((B, T), dtype=torch.bool, device=device)
-    cfg = InferenceConfig()
-    for stage in (cfg.COL_CONFIG, cfg.ROW_CONFIG, cfg.ICL_CONFIG):
-        stage.use_amp, stage.offload, stage.device = False, False, device
-    cfg.COL_CONFIG.max_batch_cells = cfg.ROW_CONFIG.max_batch_cells = max_batch_cells
-    fg = getattr(model.col_embedder, 'feature_group_size', 1)
-    fg = fg if isinstance(fg, int) else 1
-    tokens = math.ceil(e.X_support_.shape[1] / fg) + model.row_interactor.num_cls + T
-    step = min(query_chunk_size, max(1, max_batch_cells // (B * tokens)), max(1, 65535 // (B * tokens)))
-    model.inference_query_chunk_size = step
-    model.inference_support_chunk_size = min(support_chunk_size, max(1, 65535 // (B * tokens)))
-    model.row_interactor.inference_max_batch_cells = max_batch_cells
-    torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
-    torch.set_float32_matmul_precision('highest')
     values = [{t: [] for t in j.order} for j in jobs]
     quantiles = [{t: [] for t in j.order if j.engine.target_types_[t] == 2} for j in jobs]
-    model._multi_output_cache_busy = True
-    try:
-        model.clear_cache()
+    with cached_inference(e, B, T, query_chunk_size, support_chunk_size, max_batch_cells) as (cfg, step):
         with torch.inference_mode(), torch.autocast(device_type=device.type, enabled=False):
             X = features([j.engine.X_support_ for j in jobs]).float()
             Y = tensor(np.stack([j.engine.Y_support_[:, list(j.order)] for j in jobs])).float()
@@ -229,22 +212,20 @@ def _run(jobs, query_chunk_size, support_chunk_size, max_batch_cells, fast=False
                             v = v[:, :engine.target_num_classes_[target]].float().cpu().numpy()
                         elif "regression_mean" in raw:
                             mean = raw["regression_mean"][lane, :, slot].float().cpu().numpy()
-                            v = engine.target_encoders_[target].inverse_transform(mean)
+                            v = inverse_regression(engine.target_encoders_[target], mean)
                         else:
                             q = raw['regression_quantiles'][lane, :, slot].float().cpu().numpy()
                             if not fast:
                                 q = np.sort(q, axis=-1)
-                            v = engine.target_encoders_[target].inverse_transform(q.mean(-1)[:, None])
-                            quantiles[lane][target].append(engine.target_encoders_[target].inverse_transform(q.reshape(-1, 1)).reshape(q.shape))
+                            encoder = engine.target_encoders_[target]
+                            v = inverse_regression(encoder, q.mean(-1)[:, None])
+                            quantiles[lane][target].append(inverse_regression(encoder, q))
                         if not np.isfinite(v).all():
                             raise ValueError('Non-finite prediction')
                         values[lane][target].append(v)
                 del raw, X
             if options is not None and options.prefix is not None:
                 options.prefix.finish()
-    finally:
-        model.clear_cache()
-        model._multi_output_cache_busy = False
     if stats is not None:
         stats.record(options, len(jobs[0].query), step)
     return [

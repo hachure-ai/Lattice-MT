@@ -206,6 +206,12 @@ The other optimizations, chunk limits and smaller-batch retries still apply.
 The group size at fit controls loading. The group size at prediction controls
 inference. CPU and other group sizes use the usual path.
 
+Use a separate fitted estimator for each concurrent prediction. Overlapping
+access to one model's cache raises `RuntimeError`. CUDA inference temporarily
+disables TF32 matrix multiplication for the process and restores the previous
+setting when the last active batch finishes. Other CUDA work in the same
+process can observe this temporary setting.
+
 See the [CUDA benchmark](benchmarks/inference.py) for timing and prediction sensitivity checks.
 
 ### `resolve_recipe(group_size)`

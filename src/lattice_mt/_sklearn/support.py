@@ -100,9 +100,10 @@ class SupportEstimator(BaseEstimator):
             with _SkipParameterInit():
                 model = LatticeNetwork(**self.model_config_)
             model.load_state_dict(checkpoint["state_dict"], strict=True, assign=True)
-            self.model_ = model.to(self.device_, non_blocking=True).eval()
+            self.model_ = model.to(self.device_, dtype=torch.float32, non_blocking=True).eval()
         else:
-            self.model_ = LatticeNetwork(**self.model_config_)
+            # Load into FP32 parameters even if the caller changed the default dtype.
+            self.model_ = LatticeNetwork(**self.model_config_).float()
             self.model_.load_state_dict(checkpoint["state_dict"], strict=True)
             self.model_.to(self.device_).eval()
         self.model_path_ = path
@@ -193,10 +194,11 @@ class SupportEstimator(BaseEstimator):
                     raise ValueError(
                         f"Regression target {self.target_names_[target_idx]!r} contains non-finite values."
                     )
-                encoder = StandardScaler().fit(numeric.reshape(-1, 1))
-                Y_encoded[:, target_idx] = encoder.transform(
-                    numeric.reshape(-1, 1)
-                ).ravel()
+                # Subtracting the mean can overflow before division by the scale.
+                if np.max(np.abs(numeric)) > np.finfo(np.float32).max / 2:
+                    numeric = numeric.astype(np.float64)
+                encoder = StandardScaler()
+                Y_encoded[:, target_idx] = encoder.fit_transform(numeric.reshape(-1, 1)).ravel()
             self.target_encoders_.append(encoder)
         self.Y_support_ = Y_encoded
         return self
@@ -206,8 +208,9 @@ class SupportEstimator(BaseEstimator):
         kwargs: dict[str, torch.Tensor] = {}
         if self.model_.random_target_id:
             target_ids = torch.randn(
-                1, self.n_targets_, self.model_.target_id_dim, generator=generator
+                1, self.n_targets_, self.model_.target_id_dim, generator=generator,
+                dtype=torch.float32, device="cpu",
             )
             target_ids = F.normalize(target_ids, dim=-1) * np.sqrt(self.model_.target_id_dim)
-            kwargs["target_ids"] = target_ids.to(self.device_)
+            kwargs["target_ids"] = target_ids
         return kwargs
