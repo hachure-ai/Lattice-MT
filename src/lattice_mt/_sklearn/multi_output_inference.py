@@ -20,6 +20,17 @@ class MultiTargetPrediction:
     quantiles: dict
 
 
+def inverse_regression(encoder, values):
+    """Rescale points or quantiles, widening only if FP32 cannot hold the result."""
+    flat = values.reshape(-1, 1)
+    try:
+        with np.errstate(over="raise", invalid="raise"):
+            result = encoder.inverse_transform(flat)
+    except FloatingPointError:
+        result = encoder.inverse_transform(flat.astype(np.float64))
+    return result.reshape(values.shape)
+
+
 def assemble_prediction(support, values, quantiles, metadata):
     columns, matrices = [], []
     for j, value in enumerate(values):
@@ -34,6 +45,8 @@ def assemble_prediction(support, values, quantiles, metadata):
         else:
             if value.ndim != 2 or value.shape[1] != 1 or not np.isfinite(value).all():
                 raise ValueError("Regression point prediction must be finite with shape (N, 1)")
+            if j in quantiles and not np.isfinite(quantiles[j]).all():
+                raise ValueError(f"Non-finite regression quantiles for {support.target_names_[j]!r}")
             columns.append(value[:, 0])
             matrices.append(TargetMatrix(support.target_names_[j], value, "point_prediction"))
     # Never coerce numeric regression outputs into strings when mixed with labels.

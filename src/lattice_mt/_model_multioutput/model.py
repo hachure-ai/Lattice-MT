@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from contextlib import nullcontext
+from dataclasses import dataclass
 import math
 from typing import Optional
 
@@ -21,6 +22,73 @@ from .row import MultiOutputInterleavedRowInteraction
 
 CLASSIFICATION_TARGET = 1
 REGRESSION_TARGET = 2
+
+
+class ColumnPrefix:
+    """One prediction's target-independent first column outputs, never row states."""
+
+    MAX_BYTES = 16 * 1024**3
+
+    def __init__(self, model, support, query, categorical_mask):
+        self.inputs = (model, support, query, categorical_mask)
+        self.rows = len(support) + len(query)
+        self.grid = None
+        self.ready = False
+        self.disabled = False
+        self.offset = 0
+
+    def matches(self, model, support, query, categorical_mask):
+        views = (model, support, query, categorical_mask)
+        return not self.disabled and all(x is y for x, y in zip(self.inputs, views))
+
+    def discard(self):
+        self.grid = None
+        self.ready = False
+        self.disabled = True
+
+    def segment(self, embeddings, size, num_cls, *, support):
+        if self.disabled:
+            return None
+        if support:
+            self.offset = 0
+            if self.grid is None:
+                _, _, columns, dim = embeddings.shape
+                shape = (1, self.rows, columns - num_cls, dim)
+                size_bytes = math.prod(shape) * embeddings.element_size()
+                free, _ = torch.cuda.mem_get_info(embeddings.device)
+                # Include idle blocks held by PyTorch after previous calls.
+                reserved = torch.cuda.memory_reserved(embeddings.device)
+                available = free + reserved - torch.cuda.memory_allocated(embeddings.device)
+                # Count the feature grid already allocated by this batch in
+                # the starting budget. Keep at least 25% of current space free.
+                limit = min((available + embeddings.nbytes) // 2, available * 3 // 4)
+                if size_bytes > min(self.MAX_BYTES, limit):
+                    self.discard()
+                    return None
+                self.grid = embeddings.new_empty(shape)
+        start = self.offset
+        self.offset += size
+        return self.grid.narrow(1, start, size)
+
+    def finish(self):
+        if self.grid is not None:
+            if self.offset != self.rows:
+                raise RuntimeError("Incomplete column prefix")
+            self.ready = True
+
+
+@dataclass(frozen=True)
+class BatchOptions:
+    """Private to a single inference batch, shared by its support and query calls."""
+
+    share_features: bool
+    classification: bool
+    regression: bool
+    points_only: bool
+    prefix: ColumnPrefix | None = None
+    unpadded: bool = False
+    mixed_precision: bool = False
+    fp16_rows: bool = False
 
 
 class LatticeNetwork(LatticeFourierHybridAttnResInterleave):
@@ -150,9 +218,8 @@ class LatticeNetwork(LatticeFourierHybridAttnResInterleave):
 
         This is intentionally a row limit, not an ensemble batch size.  The
         interleaved column FFN materializes ``(rows, features, ff_dim)``
-        activations, which is the allocation that caused OOM even when the
-        sklearn ensemble batch size was one.  Users with unusually small GPUs
-        can lower the limit without changing predictions.
+        activations. Smaller chunks reduce peak memory. Different kernel shapes
+        can affect rounding and close class decisions, especially in FP16.
         """
         raw = getattr(self, "inference_query_chunk_size", None)
         if raw is None:
@@ -210,26 +277,32 @@ class LatticeNetwork(LatticeFourierHybridAttnResInterleave):
         target_mask: Tensor,
         target_types: Tensor,
         target_num_classes: Tensor,
+        options: BatchOptions | None = None,
     ) -> dict[str, Tensor]:
         """Decode per-target tokens and apply the public output masks."""
-        outputs = {
-            "classification_logits": self.icl_predictor.class_decoder(target_out),
-            "regression_quantiles": self.icl_predictor.regression_decoder(target_out),
-        }
-        class_ids = torch.arange(self.max_classes, device=target_out.device).view(1, 1, 1, -1)
-        valid_classes = class_ids < target_num_classes[:, None, :, None]
-        is_classification = (target_types == CLASSIFICATION_TARGET)[:, None, :, None]
-        logits = outputs["classification_logits"]
-        # Under AMP/float16 the logits are half precision, where -1e9 overflows.
-        neg_fill = max(-1e9, torch.finfo(logits.dtype).min)
-        valid_logits = logits.masked_fill(is_classification & ~valid_classes, neg_fill)
-        outputs["classification_logits"] = torch.where(
-            is_classification, valid_logits, torch.zeros_like(valid_logits)
-        )
-        outputs["regression_quantiles"] = outputs["regression_quantiles"].masked_fill(
-            ~((target_types == REGRESSION_TARGET) & target_mask)[:, None, :, None],
-            0.0,
-        )
+        outputs = {}
+        if options is None or options.classification:
+            class_ids = torch.arange(self.max_classes, device=target_out.device).view(1, 1, 1, -1)
+            valid_classes = class_ids < target_num_classes[:, None, :, None]
+            is_classification = (target_types == CLASSIFICATION_TARGET)[:, None, :, None]
+            logits = self.icl_predictor.class_decoder(target_out)
+            # Under AMP/float16 the logits are half precision, where -1e9 overflows.
+            neg_fill = max(-1e9, torch.finfo(logits.dtype).min)
+            valid_logits = logits.masked_fill(is_classification & ~valid_classes, neg_fill)
+            outputs["classification_logits"] = torch.where(
+                is_classification, valid_logits, torch.zeros_like(valid_logits)
+            )
+        if options is None or options.regression:
+            if options is not None and options.points_only:
+                key = "regression_mean"
+                values = self.icl_predictor.regression_mean(target_out)
+            else:
+                key = "regression_quantiles"
+                values = self.icl_predictor.regression_decoder(target_out)
+            outputs[key] = values.masked_fill(
+                ~((target_types == REGRESSION_TARGET) & target_mask)[:, None, :, None],
+                0.0,
+            )
         return outputs
 
     def forward(
@@ -312,6 +385,7 @@ class LatticeNetwork(LatticeFourierHybridAttnResInterleave):
         target_ids: Optional[Tensor],
         cat_mask: Optional[Tensor],
         inference_config: InferenceConfig,
+        options: BatchOptions | None = None,
     ) -> None:
         """Build every support-side cache without ever sampling support rows."""
         B, train_size, n_features = X_train.shape
@@ -336,20 +410,32 @@ class LatticeNetwork(LatticeFourierHybridAttnResInterleave):
             target_num_classes,
             target_ids=target_ids,
         )
-        embeddings = self.col_embedder.forward_with_cache(
-            X_train,
-            col_cache=self._cache.col_cache,
-            y_train=Y_train[..., 0],
-            use_cache=False,
-            store_cache=True,
-            mgr_config=inference_config.COL_CONFIG,
-            cat_mask=cat_mask,
+        if options is not None and options.share_features:
+            X_train, Y_train = X_train[:1], Y_train[:1]
+            cat_mask = cat_mask[:1] if cat_mask is not None else None
+        prefix = options.prefix if options is not None else None
+        embeddings = None
+        if prefix is None or not prefix.ready:
+            embeddings = self.col_embedder.forward_with_cache(
+                X_train,
+                col_cache=self._cache.col_cache,
+                y_train=Y_train[..., 0],
+                use_cache=False,
+                store_cache=True,
+                mgr_config=inference_config.COL_CONFIG,
+                cat_mask=cat_mask,
+            )
+        column = None if prefix is None else prefix.segment(
+            embeddings, X_train.shape[1], self.row_interactor.num_cls, support=True
         )
         H, Z = self.row_interactor.forward_with_cache(
             embeddings,
             target_tokens,
             target_mask,
             self._cache.col_cache,
+            first_column=column,
+            unpadded=options is not None and options.unpadded,
+            fp16_attention=options is not None and options.fp16_rows,
             train_size=train_size,
             use_cache=False,
             store_cache=True,
@@ -365,6 +451,9 @@ class LatticeNetwork(LatticeFourierHybridAttnResInterleave):
             train_size=train_size,
             use_cache=False,
             store_cache=True,
+            cache_only=options is not None,
+            unpadded=options is not None and options.unpadded,
+            mixed_precision=options is not None and options.mixed_precision,
         )
 
     def _cache_predict_chunk(
@@ -377,6 +466,7 @@ class LatticeNetwork(LatticeFourierHybridAttnResInterleave):
         target_ids: Optional[Tensor],
         cat_mask: Optional[Tensor],
         inference_config: InferenceConfig,
+        options: BatchOptions | None = None,
     ) -> dict[str, Tensor]:
         """Predict one query-only chunk from the cached full support context."""
         if self._cache is None:
@@ -394,19 +484,31 @@ class LatticeNetwork(LatticeFourierHybridAttnResInterleave):
             target_num_classes,
             target_ids=target_ids,
         )
-        embeddings = self.col_embedder.forward_with_cache(
-            X_test,
-            col_cache=self._cache.col_cache,
-            use_cache=True,
-            store_cache=False,
-            mgr_config=inference_config.COL_CONFIG,
-            cat_mask=cat_mask,
+        if options is not None and options.share_features:
+            X_test = X_test[:1]
+            cat_mask = cat_mask[:1] if cat_mask is not None else None
+        prefix = options.prefix if options is not None else None
+        embeddings = None
+        if prefix is None or not prefix.ready:
+            embeddings = self.col_embedder.forward_with_cache(
+                X_test,
+                col_cache=self._cache.col_cache,
+                use_cache=True,
+                store_cache=False,
+                mgr_config=inference_config.COL_CONFIG,
+                cat_mask=cat_mask,
+            )
+        column = None if prefix is None else prefix.segment(
+            embeddings, X_test.shape[1], self.row_interactor.num_cls, support=False
         )
         H, Z = self.row_interactor.forward_with_cache(
             embeddings,
             target_tokens,
             target_mask,
             self._cache.col_cache,
+            first_column=column,
+            unpadded=options is not None and options.unpadded,
+            fp16_attention=options is not None and options.fp16_rows,
             use_cache=True,
             store_cache=False,
         )
@@ -415,10 +517,12 @@ class LatticeNetwork(LatticeFourierHybridAttnResInterleave):
             self.target_to_icl(Z),
             target_mask,
             self._cache.icl_cache,
+            unpadded=options is not None and options.unpadded,
+            mixed_precision=options is not None and options.mixed_precision,
             use_cache=True,
             store_cache=False,
         )
-        return self._finalize_outputs(target_out, target_mask, target_types, target_num_classes)
+        return self._finalize_outputs(target_out, target_mask, target_types, target_num_classes, options)
 
     def forward_with_cache(
         self,
@@ -436,6 +540,7 @@ class LatticeNetwork(LatticeFourierHybridAttnResInterleave):
         cache_mode: str = "kv",
         inference_config: Optional[InferenceConfig] = None,
         cat_mask: Optional[Tensor] = None,
+        options: BatchOptions | None = None,
     ) -> Optional[dict[str, Tensor]]:
         """Exact full-support inference with query-side row chunking.
 
@@ -475,6 +580,7 @@ class LatticeNetwork(LatticeFourierHybridAttnResInterleave):
                     target_ids=target_ids,
                     cat_mask=cat_mask,
                     inference_config=inference_config,
+                    options=options,
                 )
             if X_test is None:
                 return None
@@ -510,11 +616,17 @@ class LatticeNetwork(LatticeFourierHybridAttnResInterleave):
                     target_ids=target_ids,
                     cat_mask=cat_mask,
                     inference_config=inference_config,
+                    options=options,
                 )
             for key, value in chunk.items():
                 # Prediction tensors are small compared with the feature-grid
                 # intermediates.  Offloading them immediately ensures a long
                 # test set cannot accumulate GPU output memory across chunks.
+                if options is not None and key == "regression_quantiles":
+                    value = value.sort(dim=-1).values
                 pieces.setdefault(key, []).append(value.float().cpu())
             del chunk
-        return {key: torch.cat(values, dim=1) for key, values in pieces.items()}
+        return {
+            key: values[0] if options is not None and len(values) == 1 else torch.cat(values, dim=1)
+            for key, values in pieces.items()
+        }

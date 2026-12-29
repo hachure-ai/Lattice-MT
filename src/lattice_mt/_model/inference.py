@@ -1245,8 +1245,11 @@ class InferenceManager:
         # Track in MB for consistency with disk_flush_mb
         bytes_since_flush_mb = 0.0
 
-        # Identify store-mode caches that need to be accumulated back into the original inputs
-        store_cache_keys = {name for name, v in inputs.items() if isinstance(v, KVCache) and not v.is_populated()}
+        # A store-mode column cache can already hold support statistics.
+        # Only the K/V entries are built by the sub-batches below.
+        initial_ecdf = {
+            name: v.ecdf for name, v in inputs.items() if isinstance(v, KVCache) and not v.is_populated()
+        }
 
         # Main inference loop with OOM recovery
         while True:
@@ -1268,7 +1271,7 @@ class InferenceManager:
                     # it in-place (e.g., forward_with_cache stores K/V projections
                     # into the cache object it receives).  After the batch completes,
                     # we copy those per-batch entries into the pre-allocated cache.
-                    for cache_key in store_cache_keys:
+                    for cache_key in initial_ecdf:
                         batch_cache = batch_dict[cache_key]
                         if batch_cache.is_populated():
                             original_cache = inputs[cache_key]
@@ -1318,14 +1321,15 @@ class InferenceManager:
                     async_copy.clear()
 
                 # Clear pre-allocated cache entries before retry
-                for cache_key in store_cache_keys:
+                for cache_key, ecdf in initial_ecdf.items():
                     inputs[cache_key].kv.clear()
-                    inputs[cache_key].ecdf = None
+                    inputs[cache_key].ecdf = ecdf
 
                 if batch_size <= self.min_batch_size:
-                    raise RuntimeError(
+                    # The caller may still be able to split the outer batch.
+                    raise torch.cuda.OutOfMemoryError(
                         f"Failed to execute even with minimum batch size {self.min_batch_size}. Error: {e}"
-                    )
+                    ) from e
 
                 if self.verbose:
                     print(f"OOM with batch_size={batch_size}, reducing to {max(self.min_batch_size, batch_size // 2)}")

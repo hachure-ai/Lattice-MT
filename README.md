@@ -107,7 +107,16 @@ Use `model.predict(X_query)` for just the prediction matrix. Use `predict_multi_
 | `result.target_matrices[1].values` | `(8, 1)` | Point estimates for each amount |
 | `result.quantiles["amount"]` | `(8, n_quantiles)` | Quantiles on the original scale |
 
-Record `result.metadata` to reproduce a run. It includes the selected recipe, ensemble size and checkpoint SHA-256.
+Record `result.metadata` to reproduce a run. It includes the selected recipe,
+ensemble size, checkpoint SHA-256 and the following settings for this call.
+
+| Field | Meaning |
+| --- | --- |
+| `mixed_precision_requested` | Value of the estimator's `mixed_precision` option |
+| `mixed_precision` | Whether the model actually used selective FP16 |
+| `row_attention_precision` | Dtype used for row attention, `"float32"` or `"float16"` |
+| `query_chunk_size` | Requested row limit, or `None` for automatic sizing |
+| `effective_query_chunk_sizes` | Sorted distinct row counts of completed query chunks, including any smaller final chunks |
 
 ## API
 
@@ -120,6 +129,7 @@ Record `result.metadata` to reproduce a run. It includes the selected recipe, en
 | `group_size` | `8` | Targets predicted together: `1`, `2`, `4`, `8` or `"all"` |
 | `categorical_indices` | `None` | Categorical feature columns for NumPy input |
 | `device` | `None` | `"cpu"`, `"cuda:0"`, or CUDA when available and CPU otherwise |
+| `mixed_precision` | `False` | Set to `True` to allow selective FP16 on CUDA with `group_size=8`. |
 | `model_path` | `None` | Local checkpoint; skips the Hub download |
 | `repo_id`, `revision` | `None` | Hub mirror and pinned commit; set both together |
 
@@ -138,10 +148,78 @@ By default, both methods process all query rows together when the existing
 batch limits permit. To cap the number of query rows per chunk for one call,
 pass a positive integer, e.g. `model.predict(X_query, query_chunk_size=256)`.
 
+### Automatic CUDA acceleration
+
+```python
+model = LatticeMT(
+    target_types=["classification", "regression"], device="cuda"
+)
+model.fit(X_context, y_context)
+points = model.predict(X_query)
+result = model.predict_multi_target(X_query)  # includes all regression quantiles
+```
+
+On CUDA with `group_size=8`, LatticeMT loads the verified checkpoint into a fresh
+network and skips redundant random initialization. This consumes fewer
+random numbers from PyTorch's default generator. Compatible target
+groups share a batch, identical feature views share the first column pass,
+and the final support layer computes only the keys and values needed by the
+query. All eight ensemble members are retained.
+
+The optimizations above run in FP32 by default. To enable selective FP16,
+pass `mixed_precision=True` when constructing the estimator or call
+`model.set_params(mixed_precision=True)`
+before prediction. Eligible batches use FP16 for cross-row attention and its K/V cache,
+local feed-forward layers and, for wide classification inputs (at least
+4,096 training rows and 128 transformed features), row attention.
+Weights, normalization, output heads and the public output dtypes stay
+unchanged. Probabilities, labels, regression values and quantiles can change.
+Changing the query chunk size can also affect rounding and flip near-tied
+labels, especially in FP16. Validate on your own data before enabling it.
+
+When enabled, eligibility depends on training data only. Inference stays in FP32 below 128
+training rows. With classification targets, the minimum is 2,048 rows,
+or 4,096 if any target is binary. Both classes of every binary target
+must have at least 128 training examples. A single protected target keeps
+the entire joint prediction in FP32.
+
+`predict` evaluates the mean of the regression head directly. Use
+`predict_multi_target` for the full quantiles and the point predictions
+derived from them. Floating-point rounding can change either method's
+results slightly, including labels when class probabilities are nearly tied.
+
+Within one prediction, fixed feature views can reuse the first column
+output across batches, even when each batch holds just one target group.
+The optional buffer is limited to 16 GiB and half the estimated space
+including this batch's embeddings. It also leaves at least a quarter of the
+currently available space for other work. This is not a limit on total memory.
+If the buffer does not fit, inference continues without it. Row attention,
+target interactions and subsequent layers still run separately for each
+group. No features are cached between predictions. For groups with
+all targets present and no padded features, row and target attention skip
+the empty padding mask.
+
+Larger batches or retaining the column output may use more
+memory or be slower. With more than 4,096 support rows, each member
+keeps its original batches to limit the extra memory used by the K/V cache.
+The other optimizations, chunk limits and smaller-batch retries still apply.
+The group size at fit controls loading. The group size at prediction controls
+inference. CPU and other group sizes use the usual path.
+
+Use a separate fitted estimator for each concurrent prediction. Overlapping
+access to one model's cache raises `RuntimeError`. CUDA inference temporarily
+disables TF32 matrix multiplication for the process and restores the previous
+setting when the last active batch finishes. Other CUDA work in the same
+process can observe this temporary setting.
+
+See the [CUDA benchmark](benchmarks/inference.py) for timing and prediction sensitivity checks.
+
 ### `resolve_recipe(group_size)`
 
 Returns the preset selected by `group_size`, including the checkpoint filename,
 expected SHA-256 and the grouping seeds used by the ensemble.
+The preset's `common.precision` describes the FP32 default. Check
+`result.metadata` for the precision used by a particular prediction.
 
 ## Target groups
 
@@ -209,7 +287,8 @@ python -m unittest discover -s tests -v
 ```
 
 Set `LATTICE_MT_TEST_CHECKPOINT` to an absolute path to `lattice-mt.pt` to
-include the real-weight CPU test, which is skipped otherwise.
+include the real-weight tests. The fast inference test uses CUDA when
+available and checks the CPU fallback otherwise.
 
 ## Repository layout
 
