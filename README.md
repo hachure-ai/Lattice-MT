@@ -196,6 +196,8 @@ The other optimizations, chunk limits and smaller-batch retries still apply.
 The group size at fit controls loading. The group size at prediction controls
 inference. CPU and other group sizes use the usual path.
 
+See the [CUDA benchmark](benchmarks/inference.py) for timing and prediction sensitivity checks.
+
 ### `resolve_recipe(group_size)`
 
 Returns the preset selected by `group_size`, including the checkpoint filename,
