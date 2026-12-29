@@ -60,6 +60,10 @@ class SupportEstimator(BaseEstimator):
         self.categorical_indices = categorical_indices
         self.fast_load = fast_load
 
+    def __setstate__(self, state):
+        state.setdefault("fast_load", False)
+        super().__setstate__(state)
+
     def _resolve_device(self) -> None:
         requested = self.device
         if requested is None:

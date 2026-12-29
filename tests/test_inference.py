@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import pickle
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -93,6 +94,23 @@ class CheckpointTest(unittest.TestCase):
 
 
 class InferenceTest(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("LATTICE_MT_TEST_CHECKPOINT"), "Requires the Lattice-MT checkpoint")
+    def test_fitted_estimator_with_legacy_pickle_state(self):
+        x = np.random.default_rng(0).normal(size=(16, 3))
+        model = LatticeMT(
+            target_types="regression", group_size=2, device="cpu",
+            model_path=os.environ["LATTICE_MT_TEST_CHECKPOINT"],
+        ).fit(x, x[:, 0])
+        expected = model.predict(x[:1])
+        del model.mixed_precision
+        del model._support_.fast_load
+        restored = pickle.loads(pickle.dumps(model))
+        np.testing.assert_array_equal(restored.predict(x[:1]), expected)
+        restored.set_params(mixed_precision=True)
+        result = restored.predict_multi_target(x[:1], group_size=8)
+        self.assertTrue(result.metadata["mixed_precision_requested"])
+        self.assertFalse(result.metadata["mixed_precision"])
+
     @unittest.skipUnless(os.environ.get("LATTICE_MT_TEST_CHECKPOINT"), "Requires the Lattice-MT checkpoint")
     def test_query_chunk_size_override_is_per_call(self):
         rng = np.random.default_rng(7)

@@ -218,9 +218,8 @@ class LatticeNetwork(LatticeFourierHybridAttnResInterleave):
 
         This is intentionally a row limit, not an ensemble batch size.  The
         interleaved column FFN materializes ``(rows, features, ff_dim)``
-        activations, which is the allocation that caused OOM even when the
-        sklearn ensemble batch size was one.  Users with unusually small GPUs
-        can lower the limit without changing predictions.
+        activations. Smaller chunks reduce peak memory. Different kernel shapes
+        can affect rounding and close class decisions, especially in FP16.
         """
         raw = getattr(self, "inference_query_chunk_size", None)
         if raw is None:

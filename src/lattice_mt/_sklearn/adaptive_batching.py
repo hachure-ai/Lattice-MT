@@ -1,6 +1,6 @@
 """Batch compatible target groups and retain their support K/V during each query."""
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import islice
 
 import numpy as np
@@ -11,6 +11,23 @@ from lattice_mt._model_multioutput.model import BatchOptions, ColumnPrefix
 
 # The feature-cell limit alone misses the per-row K/V cost of long, narrow inputs.
 _MAX_CROSS_MEMBER_ROWS = 4096
+
+
+@dataclass
+class InferenceStats:
+    """Execution settings of successful batches in a single prediction."""
+
+    mixed_precision: bool = False
+    fp16_rows: bool = False
+    chunk_sizes: set[int] = field(default_factory=set)
+
+    def record(self, options: BatchOptions | None, rows: int, step: int):
+        if options is not None:
+            self.mixed_precision |= options.mixed_precision
+            self.fp16_rows |= options.fp16_rows
+        self.chunk_sizes.add(min(rows, step))
+        if rows % step:
+            self.chunk_sizes.add(rows % step)
 
 
 @dataclass
@@ -67,9 +84,9 @@ def _predict_window(window, **kwargs):
 
 
 def predict_jobs(jobs, *, fallback, batch_size=4, query_chunk_size=256,
-                 support_chunk_size=256, max_batch_cells=262144, fast=False, points_only=False):
+                 support_chunk_size=256, max_batch_cells=262144, fast=False, points_only=False, stats=None):
     """Yield results in the original target-group order."""
-    settings = (query_chunk_size, support_chunk_size, max_batch_cells, fast, points_only)
+    settings = (query_chunk_size, support_chunk_size, max_batch_cells, fast, points_only, stats)
 
     def run(group):
         try:
@@ -98,6 +115,7 @@ def predict_jobs(jobs, *, fallback, batch_size=4, query_chunk_size=256,
                 support_chunk_size=support_chunk_size,
                 max_batch_cells=max_batch_cells,
                 options=options,
+                stats=stats,
             )]
         middle = len(group) // 2
         return run(group[:middle]) + run(group[middle:])
@@ -144,7 +162,7 @@ def _batch_options(jobs, kinds, points_only):
     )
 
 
-def _run(jobs, query_chunk_size, support_chunk_size, max_batch_cells, fast=False, points_only=False):
+def _run(jobs, query_chunk_size, support_chunk_size, max_batch_cells, fast=False, points_only=False, stats=None):
     from lattice_mt._model.inference_config import InferenceConfig
     e, model = jobs[0].engine, jobs[0].engine.model_
     if getattr(model, '_multi_output_cache_busy', False):
@@ -227,6 +245,8 @@ def _run(jobs, query_chunk_size, support_chunk_size, max_batch_cells, fast=False
     finally:
         model.clear_cache()
         model._multi_output_cache_busy = False
+    if stats is not None:
+        stats.record(options, len(jobs[0].query), step)
     return [
         (
             {target: np.concatenate(blocks) for target, blocks in group_values.items()},

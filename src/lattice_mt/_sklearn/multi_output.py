@@ -11,7 +11,7 @@ from sklearn.base import BaseEstimator
 from sklearn.utils.validation import check_is_fitted
 
 from lattice_mt._model_multioutput.model import ColumnPrefix
-from .adaptive_batching import Job, predict_members
+from .adaptive_batching import InferenceStats, Job, predict_members
 from .lattice_preprocessing.catalog import load_checkpoint_path, resolve_recipe
 from .lattice_preprocessing.member_features import MemberFeatures
 from .member_inference import predict_member
@@ -68,9 +68,8 @@ class LatticeMT(BaseEstimator):
     group_size select a frozen preprocessing recipe. Fit prepares the labeled
     context without updating network weights.
 
-    CUDA inference with group_size=8 automatically uses batched execution
-    and selective FP16 where eligible. Set mixed_precision=False to keep
-    computation in FP32 while retaining the other CUDA optimizations.
+    CUDA inference with group_size=8 uses batched FP32 execution by default.
+    Set mixed_precision=True to allow selective FP16 where eligible.
     Rounding can change probabilities, labels, regression estimates and quantiles.
     Predicting points can differ slightly from averaging the full quantiles.
     """
@@ -86,7 +85,7 @@ class LatticeMT(BaseEstimator):
         model_path=None,
         repo_id=None,
         revision=None,
-        mixed_precision=True,
+        mixed_precision=False,
     ):
         self.target_types = target_types
         self.group_size = group_size
@@ -97,6 +96,11 @@ class LatticeMT(BaseEstimator):
         self.repo_id = repo_id
         self.revision = revision
         self.mixed_precision = mixed_precision
+
+    def __setstate__(self, state):
+        # Models saved before CUDA batching always used FP32.
+        state.setdefault("mixed_precision", False)
+        super().__setstate__(state)
 
     def _use_g8_path(self, spec):
         if not isinstance(self.mixed_precision, bool):
@@ -145,12 +149,10 @@ class LatticeMT(BaseEstimator):
         spec = self._recipe_ if group_size is None else resolve_recipe(group_size)
         recipe = spec["second"]
         settings = spec["common"]
-        if query_chunk_size is None:
-            query_chunk_size = len(X)
-        elif isinstance(query_chunk_size, Integral) and not isinstance(query_chunk_size, bool) and query_chunk_size > 0:
+        if query_chunk_size is not None:
+            if isinstance(query_chunk_size, bool) or not isinstance(query_chunk_size, Integral) or query_chunk_size <= 0:
+                raise ValueError("query_chunk_size must be a positive integer")
             query_chunk_size = int(query_chunk_size)
-        else:
-            raise ValueError("query_chunk_size must be a positive integer")
         members = settings["ensemble_members"]
         support = self._support_
         fast = self._use_g8_path(spec) and support.device_.type == "cuda"
@@ -191,13 +193,15 @@ class LatticeMT(BaseEstimator):
                 orders.sort(key=lambda o: (len(o), o))
                 yield member, [Job(view, query, order, codes, prefix, mixed) for order in orders]
 
+        stats = InferenceStats()
         results = predict_members(
             member_jobs(),
+            stats=stats,
             fast=fast,
             points_only=fast and points_only,
             fallback=predict_member,
             batch_size=settings["member_batch_size"],
-            query_chunk_size=query_chunk_size,
+            query_chunk_size=query_chunk_size or len(X),
             support_chunk_size=settings["support_chunk_size"],
             max_batch_cells=settings["max_batch_cells"],
         )
@@ -235,6 +239,11 @@ class LatticeMT(BaseEstimator):
                 inference_ensemble_size=members,
                 checkpoint_sha256=spec["checkpoint"]["sha256"],
                 preprocessing="selected",
+                mixed_precision_requested=self.mixed_precision,
+                mixed_precision=stats.mixed_precision,
+                row_attention_precision="float16" if stats.fp16_rows else "float32",
+                query_chunk_size=query_chunk_size,
+                effective_query_chunk_sizes=sorted(stats.chunk_sizes),
             ),
         )
 

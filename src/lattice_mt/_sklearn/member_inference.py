@@ -9,7 +9,7 @@ from .inference_inputs import host_outputs
 
 
 def predict_member(estimator, query, order, codes, *, query_chunk_size=256,
-                   support_chunk_size=256, max_batch_cells=262144, options=None):
+                   support_chunk_size=256, max_batch_cells=262144, options=None, stats=None):
     """Return predictions and quantiles in logical target order.
 
     ``query`` has already undergone this member's train-fitted preprocessing.
@@ -90,6 +90,8 @@ def predict_member(estimator, query, order, codes, *, query_chunk_size=256,
     finally:
         model.clear_cache()
         model._multi_output_cache_busy = False
+    if stats is not None:
+        stats.record(options, len(query), step)
     return (
         {target: np.concatenate(values) for target, values in blocks.items()},
         {target: np.concatenate(values) for target, values in quantiles.items() if values},

@@ -7,6 +7,7 @@ Use the same GPU, dependencies and checkpoint for both source trees (bash):
     PYTHONPATH=../lattice-base/src python benchmarks/inference.py upstream
     PYTHONPATH=src python benchmarks/inference.py fp32
     PYTHONPATH=src python benchmarks/inference.py default
+    PYTHONPATH=src python benchmarks/inference.py mixed
     PYTHONPATH=src python benchmarks/inference.py sensitivity
 
 Append --case digits to time one workload. Divide upstream median fit+predict
@@ -83,7 +84,8 @@ def estimator(types, **options):
 
 def measure(inputs, mode, method):
     x, query, y, types = inputs
-    model = estimator(types, **({"mixed_precision": False} if mode == "fp32" else {}))
+    options = {"mixed_precision": mode == "mixed"} if mode in ("fp32", "mixed") else {}
+    model = estimator(types, **options)
     gc.collect()
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
@@ -100,15 +102,17 @@ def measure(inputs, mode, method):
 
 
 def sensitivity():
-    """Compare accelerated FP32 and default labels on identical random inputs."""
+    """Compare accelerated FP32 and optional mixed precision on identical inputs."""
     x, query, y, types = data("wide-classification")
     model = estimator(types).fit(x, y)
-    default = model.predict_multi_target(query)
-    fp32 = model.set_params(mixed_precision=False).predict_multi_target(query)
-    changed = fp32.prediction != default.prediction
+    fp32 = model.predict_multi_target(query)
+    mixed = model.set_params(mixed_precision=True).predict_multi_target(query)
+    if fp32.metadata["mixed_precision"] or not mixed.metadata["mixed_precision"]:
+        raise RuntimeError("Expected FP32 by default and mixed precision when enabled")
+    changed = fp32.prediction != mixed.prediction
     close = 0
     max_delta = 0.0
-    for j, (a, b) in enumerate(zip(fp32.target_matrices, default.target_matrices, strict=True)):
+    for j, (a, b) in enumerate(zip(fp32.target_matrices, mixed.target_matrices, strict=True)):
         np.testing.assert_array_equal(a.classes, b.classes)
         top = np.sort(a.values, axis=1)[:, -2:]
         close += np.count_nonzero(changed[:, j] & (top[:, 1] - top[:, 0] <= 0.005))
@@ -119,7 +123,7 @@ def sensitivity():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("mode", choices=("upstream", "fp32", "default", "sensitivity"))
+    parser.add_argument("mode", choices=("upstream", "fp32", "default", "mixed", "sensitivity"))
     parser.add_argument("--case", choices=CASES, help="Time just this workload")
     args = parser.parse_args()
     if not os.environ.get("LATTICE_MT_TEST_CHECKPOINT") or not torch.cuda.is_available():
