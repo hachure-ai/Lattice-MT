@@ -133,7 +133,7 @@ ensemble size (`inference_ensemble_size`), checkpoint SHA-256 and the following 
 | `device` | `None` | `"cpu"`, `"cuda:0"`, or CUDA when available and CPU otherwise |
 | `ensemble_members` | `8` | Positive integer. Each member covers all targets. |
 | `preprocessing` | `"shared"` | Support-fitted views with CUDA reuse where possible. Use `"adaptive"` for independent views or `"selected"` for the original recipe. |
-| `mixed_precision` | `False` | Set to `True` to allow selective FP16 on CUDA with `group_size=8`. |
+| `mixed_precision` | `True` | Eligible CUDA batches with `group_size=8` use selective FP16. Set to `False` for FP32. |
 | `model_path` | `None` | Local checkpoint; skips the Hub download |
 | `repo_id`, `revision` | `None` | Hub mirror and pinned commit; set both together |
 
@@ -170,16 +170,17 @@ groups share a batch, identical feature views share the first column pass,
 and the final support layer computes only the keys and values needed by the
 query. All requested ensemble members are retained.
 
-The optimizations above run in FP32 by default. To enable selective FP16,
-pass `mixed_precision=True` when constructing the estimator or call
-`model.set_params(mixed_precision=True)`
-before prediction. Eligible batches use FP16 for cross-row attention and its K/V cache,
+New estimators use selective FP16 by default on eligible CUDA inputs with
+`group_size=8`. To force FP32, pass `mixed_precision=False` at construction
+or call `model.set_params(mixed_precision=False)` before prediction.
+CPU and other group sizes use FP32. Saved estimators retain their original
+setting. Eligible batches use FP16 for cross-row attention and its K/V cache,
 local feed-forward layers and, for wide classification inputs (at least
 4,096 training rows and 128 transformed features), row attention.
 Weights, normalization, output heads and the public output dtypes stay
 unchanged. Probabilities, labels, regression values and quantiles can change.
 Changing the query chunk size can also affect rounding and flip near-tied
-labels, especially in FP16. Validate on your own data before enabling it.
+labels, especially in FP16. Check the effective precision in `result.metadata`.
 
 When enabled, eligibility depends on training data only. Inference stays in FP32 below 128
 training rows. With classification targets, the minimum is 2,048 rows,
@@ -222,14 +223,14 @@ See the [CUDA benchmark](benchmarks/inference.py) for timing and prediction sens
 
 New estimators default to `preprocessing="shared"`, `ensemble_members=8`
 and `group_size=8`. **This changes predictions and can increase peak memory.**
-Use `preprocessing="selected"` with eight members to reproduce the original
-recipe. Older saved estimators without this option keep that recipe.
+Use `preprocessing="selected", mixed_precision=False` with eight members
+to reproduce the original FP32 recipe. Older saved estimators without this option keep that recipe.
 
 ```python
 model = LatticeMT(target_types="regression", ensemble_members=5, group_size=2)
 model.fit(X_train, y_train)
 result = model.predict_multi_target(X_query)
-model.set_params(ensemble_members=8, preprocessing="selected")
+model.set_params(ensemble_members=8, preprocessing="selected", mixed_precision=False)
 original = model.predict_multi_target(X_query)
 ```
 
@@ -273,7 +274,7 @@ export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 NUMEXPR_NUM_TH
 python benchmarks/preprocessing.py --download
 ```
 
-Each case uses the same split across modes. After one warm-up per mode,
+Each case uses the same split and explicit FP32 across modes. After one warm-up per mode,
 the script rotates their order over three trials. Times include a fresh
 fit and one complete prediction. Scores and times are medians. Memory
 is the largest peak allocation. Exact input matches in the support set
@@ -298,7 +299,7 @@ original preprocessing in all three modes.
 Returns the preset selected by `group_size`, including the checkpoint filename,
 expected SHA-256 and the grouping seeds used by the ensemble.
 The preset does not include estimator overrides.
-The preset's `common.precision` describes the FP32 default. Check
+The preset's `common.precision` describes the FP32 weights. Check
 `result.metadata` for the precision used by a particular prediction.
 
 ## Target groups

@@ -105,13 +105,13 @@ def measure(inputs, mode, method):
 
 
 def sensitivity():
-    """Compare accelerated FP32 and optional mixed precision on identical inputs."""
+    """Compare explicit FP32 and default mixed precision on identical inputs."""
     x, query, y, types = data("wide-classification")
     model = estimator(types).fit(x, y)
-    fp32 = model.predict_multi_target(query)
-    mixed = model.set_params(mixed_precision=True).predict_multi_target(query)
+    mixed = model.predict_multi_target(query)
+    fp32 = model.set_params(mixed_precision=False).predict_multi_target(query)
     if fp32.metadata["mixed_precision"] or not mixed.metadata["mixed_precision"]:
-        raise RuntimeError("Expected FP32 by default and mixed precision when enabled")
+        raise RuntimeError("Expected mixed precision by default and FP32 when disabled")
     changed = fp32.prediction != mixed.prediction
     close = 0
     max_delta = 0.0

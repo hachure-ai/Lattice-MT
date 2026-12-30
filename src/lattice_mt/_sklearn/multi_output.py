@@ -75,8 +75,8 @@ class LatticeMT(BaseEstimator):
     for independent views or "selected" for the original checkpoint recipe.
     These choices can change predictions and peak memory.
 
-    CUDA inference with group_size=8 uses batched FP32 execution by default.
-    Set mixed_precision=True to allow selective FP16 where eligible.
+    Eligible CUDA batches with group_size=8 use selective FP16 by default.
+    Set mixed_precision=False to keep inference in FP32.
     Rounding can change probabilities, labels, regression estimates and quantiles.
     Predicting points can differ slightly from averaging the full quantiles.
     """
@@ -92,7 +92,7 @@ class LatticeMT(BaseEstimator):
         model_path=None,
         repo_id=None,
         revision=None,
-        mixed_precision=False,
+        mixed_precision=True,
         preprocessing="shared",
         ensemble_members=8,
     ):

@@ -148,14 +148,14 @@ def scores(truth, kinds, values):
 
 def measure(inputs, mode, args):
     x, y, q, truth, kinds = inputs
-    # Exercise the constructor defaults in the shared arm.
+    # Hold precision fixed to isolate the effect of feature preprocessing.
     options = {} if mode == "shared" else {"preprocessing": mode}
     if args.members != 8:
         options["ensemble_members"] = args.members
     if args.group_size != "8":
         options["group_size"] = "all" if args.group_size == "all" else int(args.group_size)
     model = LatticeMT(target_types=kinds, device="cuda:0",
-                      model_path=os.environ["LATTICE_MT_TEST_CHECKPOINT"], **options)
+                      model_path=os.environ["LATTICE_MT_TEST_CHECKPOINT"], mixed_precision=False, **options)
     gc.collect()
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
