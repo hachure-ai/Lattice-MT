@@ -11,7 +11,7 @@ Use the same GPU, dependencies and checkpoint for both source trees (bash):
     PYTHONPATH=src python benchmarks/inference.py sensitivity
 
 Append --case digits to time one workload. Divide upstream median fit+predict
-time by the corresponding default median to obtain each speedup.
+time by the corresponding CUDA median with the original recipe to obtain each speedup.
 """
 
 import argparse
@@ -76,6 +76,9 @@ def data(name):
 
 
 def estimator(types, **options):
+    # Hold preprocessing fixed for the CUDA-only comparison with older releases.
+    if "preprocessing" in LatticeMT(target_types=types).get_params():
+        options["preprocessing"] = "selected"
     return LatticeMT(
         target_types=types, device="cuda:0",
         model_path=os.environ["LATTICE_MT_TEST_CHECKPOINT"], **options,
@@ -102,13 +105,13 @@ def measure(inputs, mode, method):
 
 
 def sensitivity():
-    """Compare accelerated FP32 and optional mixed precision on identical inputs."""
+    """Compare explicit FP32 and default mixed precision on identical inputs."""
     x, query, y, types = data("wide-classification")
     model = estimator(types).fit(x, y)
-    fp32 = model.predict_multi_target(query)
-    mixed = model.set_params(mixed_precision=True).predict_multi_target(query)
+    mixed = model.predict_multi_target(query)
+    fp32 = model.set_params(mixed_precision=False).predict_multi_target(query)
     if fp32.metadata["mixed_precision"] or not mixed.metadata["mixed_precision"]:
-        raise RuntimeError("Expected FP32 by default and mixed precision when enabled")
+        raise RuntimeError("Expected mixed precision by default and FP32 when disabled")
     changed = fp32.prediction != mixed.prediction
     close = 0
     max_delta = 0.0

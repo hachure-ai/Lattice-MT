@@ -28,6 +28,21 @@ def _chunk_len(total: int, seq_len: int, budget: int, batch: int = 1) -> int:
     return -(-total // n_chunks)
 
 
+class ColumnSelection:
+    """Read-only token selection. Materialize only the requested row chunk."""
+
+    def __init__(self, data, ids):
+        self.data = data
+        self.ids = ids
+        self.template = data[:, :, :ids.size(1)]
+
+    def gather(self, start=0, end=None):
+        data = self.data[:, start:end]
+        batch, width = self.ids.shape
+        positions = self.ids[:, None, :, None].expand(batch, data.size(1), width, data.size(-1))
+        return data.expand(batch, -1, -1, -1).gather(2, positions)
+
+
 class MultiOutputInterleavedRowInteraction(nn.Module):
     """Alternate feature-only column attention and target-aware row attention."""
 
@@ -206,7 +221,7 @@ class MultiOutputInterleavedRowInteraction(nn.Module):
         col_cache: Optional[KVCache] = None,
         use_cache: bool = False,
         store_cache: bool = False,
-        first_column: Optional[Tensor] = None,
+        first_column: Optional[Tensor | ColumnSelection] = None,
         reuse_column: bool = False,
         fp16_attention: bool = False,
     ) -> tuple[Tensor, Tensor, Tensor]:
@@ -320,7 +335,7 @@ class MultiOutputInterleavedRowInteraction(nn.Module):
         use_cache: bool = False,
         store_cache: bool = True,
         support_chunk_size: Optional[int] = None,
-        first_column: Optional[Tensor] = None,
+        first_column: Optional[Tensor | ColumnSelection] = None,
         unpadded: bool = False,
         fp16_attention: bool = False,
     ) -> tuple[Tensor, Tensor]:
@@ -341,7 +356,11 @@ class MultiOutputInterleavedRowInteraction(nn.Module):
 
         B, N = target_tokens.shape[:2]
         reuse_column = embeddings is None
-        features = first_column if reuse_column else embeddings[:, :, self.num_cls :, :]
+        mapped = reuse_column and isinstance(first_column, ColumnSelection)
+        if mapped:
+            features = first_column.template
+        else:
+            features = first_column if reuse_column else embeddings[:, :, self.num_cls :, :]
         cls = self.cls_tokens.to(features).expand(B, N, self.num_cls, self.embed_dim)
         targets = target_tokens
 
@@ -384,6 +403,9 @@ class MultiOutputInterleavedRowInteraction(nn.Module):
                 reuse_column=reuse_column,
                 fp16_attention=fp16_attention,
             )
+
+        if mapped:
+            first_column = first_column.gather()
 
         last = len(self.col_blocks) - 1
         for index in range(last):
@@ -433,7 +455,7 @@ class MultiOutputInterleavedRowInteraction(nn.Module):
         col_cache: KVCache,
         train_size: int,
         chunk_size: int,
-        first_column: Optional[Tensor],
+        first_column: Optional[Tensor | ColumnSelection],
         reuse_column: bool,
         fp16_attention: bool = False,
     ) -> tuple[Tensor, Tensor]:
@@ -470,7 +492,11 @@ class MultiOutputInterleavedRowInteraction(nn.Module):
                     col_cache=col_cache,
                     use_cache=True,
                     store_cache=False,
-                    first_column=None if first_column is None else first_column[:, start:end],
+                    first_column=(
+                        None if first_column is None or index else
+                        first_column[:, start:end] if isinstance(first_column, Tensor) else
+                        first_column.gather(start, end)
+                    ),
                     reuse_column=reuse_column,
                     fp16_attention=fp16_attention,
                 )

@@ -230,9 +230,9 @@ class FastInferenceTest(unittest.TestCase):
 
     def test_option_is_cloneable_and_validated_before_loading(self):
         estimator = LatticeMT(target_types="regression")
-        self.assertFalse(estimator.mixed_precision)
-        self.assertFalse(clone(estimator).mixed_precision)
-        self.assertTrue(clone(estimator.set_params(mixed_precision=True)).mixed_precision)
+        self.assertTrue(estimator.mixed_precision)
+        self.assertTrue(clone(estimator).mixed_precision)
+        self.assertFalse(clone(estimator.set_params(mixed_precision=False)).mixed_precision)
         with self.assertRaisesRegex(ValueError, "mixed_precision"):
             estimator.set_params(mixed_precision="false").fit([[1.0]], [[1.0]])
 
@@ -342,7 +342,7 @@ class FastInferenceTest(unittest.TestCase):
             fast.predict(query, group_size=4)
             self.assertEqual(run.call_count, 8)
         self.assertEqual(actual.metadata, expected.metadata)
-        self.assertFalse(actual.metadata["mixed_precision_requested"])
+        self.assertTrue(actual.metadata["mixed_precision_requested"])
         self.assertFalse(actual.metadata["mixed_precision"])
         self.assertEqual(actual.metadata["row_attention_precision"], "float32")
         self.assertEqual(actual.metadata["query_chunk_size"], 3)
@@ -381,7 +381,13 @@ class FastInferenceTest(unittest.TestCase):
                 seen.add((kv.key.dtype, kv.value.dtype))
 
         with net.icl_predictor.cross_row.blocks[-1].attn.register_forward_pre_hook(observe, with_kwargs=True):
-            baseline = model.predict_multi_target(X[128:])
+            automatic = model.predict_multi_target(X[128:])
+            self.assertTrue(automatic.metadata["mixed_precision_requested"])
+            self.assertTrue(automatic.metadata["mixed_precision"])
+            self.assertEqual(seen, {(torch.float16, torch.float16)})
+            seen.clear()
+            baseline = model.set_params(mixed_precision=False).predict_multi_target(X[128:])
+            self.assertFalse(baseline.metadata["mixed_precision_requested"])
             self.assertFalse(baseline.metadata["mixed_precision"])
             self.assertEqual(seen, {(torch.float32, torch.float32)})
             seen.clear()
@@ -425,7 +431,7 @@ class FastInferenceTest(unittest.TestCase):
         torch.cuda.is_available() and os.environ.get("LATTICE_MT_TEST_CHECKPOINT"),
         "Requires CUDA and the Lattice-MT checkpoint",
     )
-    def test_wide_classification_default_and_opt_in_across_chunks(self):
+    def test_wide_classification_default_and_fp32_across_chunks(self):
         rng = np.random.default_rng(2727)
         x = rng.normal(size=(4096 + 17, 128))
         y = (x[:4096, 0] > 0).astype(int)
@@ -434,20 +440,21 @@ class FastInferenceTest(unittest.TestCase):
             model_path=os.environ["LATTICE_MT_TEST_CHECKPOINT"],
         ).fit(x[:4096], y)
         query = x[4096:]
-        default = model.predict_multi_target(query)
+        mixed = model.predict_multi_target(query, query_chunk_size=8)
+        self.assertTrue(mixed.metadata["mixed_precision_requested"])
+        fp32 = model.set_params(mixed_precision=False).predict_multi_target(query)
         chunked = model.predict_multi_target(query, query_chunk_size=8)
-        self.assertFalse(default.metadata["mixed_precision"])
-        self.assertEqual(default.metadata["row_attention_precision"], "float32")
+        self.assertFalse(fp32.metadata["mixed_precision"])
+        self.assertEqual(fp32.metadata["row_attention_precision"], "float32")
         self.assertEqual(chunked.metadata["effective_query_chunk_sizes"], [1, 8])
-        np.testing.assert_array_equal(default.prediction, chunked.prediction)
+        np.testing.assert_array_equal(fp32.prediction, chunked.prediction)
         np.testing.assert_allclose(
-            default.target_matrices[0].values, chunked.target_matrices[0].values, atol=1e-4, rtol=1e-4,
+            fp32.target_matrices[0].values, chunked.target_matrices[0].values, atol=1e-4, rtol=1e-4,
         )
-        mixed = model.set_params(mixed_precision=True).predict_multi_target(query, query_chunk_size=8)
         self.assertTrue(mixed.metadata["mixed_precision"])
         self.assertEqual(mixed.metadata["row_attention_precision"], "float16")
         np.testing.assert_allclose(
-            default.target_matrices[0].values, mixed.target_matrices[0].values, atol=0.01, rtol=0.01,
+            fp32.target_matrices[0].values, mixed.target_matrices[0].values, atol=0.01, rtol=0.01,
         )
 
     @unittest.skipUnless(
