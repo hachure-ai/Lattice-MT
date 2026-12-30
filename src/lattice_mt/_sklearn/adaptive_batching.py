@@ -1,11 +1,12 @@
 """Batch compatible target groups and retain their support K/V during each query."""
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import islice
 
 import numpy as np
 import torch
 
 from lattice_mt._model_multioutput.model import BatchOptions, ColumnPrefix
+from .encoded_groups import BatchSelection, Pick
 from .inference_context import cached_inference
 from .multi_output_inference import inverse_regression
 
@@ -21,6 +22,7 @@ class InferenceStats:
     mixed_precision: bool = False
     fp16_rows: bool = False
     chunk_sizes: set[int] = field(default_factory=set)
+    column_reuse: str = "none"
 
     def record(self, options: BatchOptions | None, rows: int, step: int):
         if options is not None:
@@ -39,12 +41,14 @@ class Job:
     codes: dict
     prefix: ColumnPrefix | None = None
     mixed_precision: bool = False
+    selection: Pick | None = None
 
 
 def _compatible(j):
     e = j.engine
     return (id(e.model_), tuple(e.X_support_.shape), tuple(j.query.shape), len(j.order),
-            tuple(sorted(j.codes)), str(e.device_), j.mixed_precision)
+            tuple(sorted(j.codes)), str(e.device_), j.mixed_precision,
+            id(j.selection.grid) if j.selection is not None else None)
 
 
 def _batch_limit(job, batch_size):
@@ -93,6 +97,10 @@ def predict_jobs(jobs, *, fallback, batch_size=4, query_chunk_size=256,
         try:
             return _run(group, *settings)
         except torch.cuda.OutOfMemoryError:
+            if group[0].selection is not None:
+                # An unencoded slice cannot stand in for a member's token indices.
+                # Restart the complete request with the unshared recipe.
+                raise
             # Leave the exception handler so the traceback releases the
             # failed batch's tensors before we retry with fewer lanes.
             pass
@@ -181,7 +189,22 @@ def _run(jobs, query_chunk_size, support_chunk_size, max_batch_cells, fast=False
     kinds = tensor(kinds)
     counts = tensor(np.stack([j.engine.target_num_classes_[list(j.order)] for j in jobs]))
 
+    selection = jobs[0].selection
+    if selection is not None:
+        if not fast or options.prefix is not None:
+            raise RuntimeError("Encoded selections require CUDA batching")
+        rows, width = e.X_support_.shape
+        if rows > _MAX_CROSS_MEMBER_ROWS and width <= 64:
+            # The existing cell and kernel limits still apply to each row block.
+            support_chunk_size = max(support_chunk_size, 1024)
+
+    reused_prefix = options is not None and options.prefix is not None and options.prefix.ready
+
     def features(arrays):
+        if selection is not None:
+            # The first column pass is supplied by BatchSelection. Only the
+            # input shape is needed by subsequent model calls.
+            return torch.zeros((), device=device, dtype=torch.float32).expand(B, *arrays[0].shape)
         if options is not None and options.share_features:
             return tensor(arrays[0]).unsqueeze(0).expand(B, *arrays[0].shape)
         return tensor(np.stack(arrays))
@@ -192,6 +215,9 @@ def _run(jobs, query_chunk_size, support_chunk_size, max_batch_cells, fast=False
     quantiles = [{t: [] for t in j.order if j.engine.target_types_[t] == 2} for j in jobs]
     with cached_inference(e, B, T, query_chunk_size, support_chunk_size, max_batch_cells) as (cfg, step):
         with torch.inference_mode(), torch.autocast(device_type=device.type, enabled=False):
+            if selection is not None:
+                mapped = BatchSelection([j.selection for j in jobs], model, cfg, device, step)
+                options = replace(options, prefix=mapped)
             X = features([j.engine.X_support_ for j in jobs]).float()
             Y = tensor(np.stack([j.engine.Y_support_[:, list(j.order)] for j in jobs])).float()
             model.forward_with_cache(
@@ -228,6 +254,10 @@ def _run(jobs, query_chunk_size, support_chunk_size, max_batch_cells, fast=False
                 options.prefix.finish()
     if stats is not None:
         stats.record(options, len(jobs[0].query), step)
+        if selection is not None:
+            stats.column_reuse = "members"
+        elif reused_prefix and stats.column_reuse == "none":
+            stats.column_reuse = "targets"
     return [
         (
             {target: np.concatenate(blocks) for target, blocks in group_values.items()},

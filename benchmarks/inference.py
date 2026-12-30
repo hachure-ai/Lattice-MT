@@ -11,7 +11,7 @@ Use the same GPU, dependencies and checkpoint for both source trees (bash):
     PYTHONPATH=src python benchmarks/inference.py sensitivity
 
 Append --case digits to time one workload. Divide upstream median fit+predict
-time by the corresponding default median to obtain each speedup.
+time by the corresponding CUDA median with the original recipe to obtain each speedup.
 """
 
 import argparse
@@ -76,6 +76,9 @@ def data(name):
 
 
 def estimator(types, **options):
+    # Hold preprocessing fixed for the CUDA-only comparison with older releases.
+    if "preprocessing" in LatticeMT(target_types=types).get_params():
+        options["preprocessing"] = "selected"
     return LatticeMT(
         target_types=types, device="cuda:0",
         model_path=os.environ["LATTICE_MT_TEST_CHECKPOINT"], **options,

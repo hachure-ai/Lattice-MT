@@ -108,10 +108,12 @@ Use `model.predict(X_query)` for just the prediction matrix. Use `predict_multi_
 | `result.quantiles["amount"]` | `(8, n_quantiles)` | Quantiles on the original scale |
 
 Record `result.metadata` to reproduce a run. It includes the selected recipe,
-ensemble size, checkpoint SHA-256 and the following settings for this call.
+ensemble size (`inference_ensemble_size`), checkpoint SHA-256 and the following settings for this call.
 
 | Field | Meaning |
 | --- | --- |
+| `preprocessing` | Effective recipe, `"selected"`, `"adaptive"` or `"shared"` |
+| `column_reuse` | For `"shared"`, reuse across members (`"members"`), target groups (`"targets"`) or neither (`"none"`) |
 | `mixed_precision_requested` | Value of the estimator's `mixed_precision` option |
 | `mixed_precision` | Whether the model actually used selective FP16 |
 | `row_attention_precision` | Dtype used for row attention, `"float32"` or `"float16"` |
@@ -129,6 +131,8 @@ ensemble size, checkpoint SHA-256 and the following settings for this call.
 | `group_size` | `8` | Targets predicted together: `1`, `2`, `4`, `8` or `"all"` |
 | `categorical_indices` | `None` | Categorical feature columns for NumPy input |
 | `device` | `None` | `"cpu"`, `"cuda:0"`, or CUDA when available and CPU otherwise |
+| `ensemble_members` | `8` | Positive integer. Each member covers all targets. |
+| `preprocessing` | `"shared"` | Support-fitted views with CUDA reuse where possible. Use `"adaptive"` for independent views or `"selected"` for the original recipe. |
 | `mixed_precision` | `False` | Set to `True` to allow selective FP16 on CUDA with `group_size=8`. |
 | `model_path` | `None` | Local checkpoint; skips the Hub download |
 | `repo_id`, `revision` | `None` | Hub mirror and pinned commit; set both together |
@@ -164,7 +168,7 @@ network and skips redundant random initialization. This consumes fewer
 random numbers from PyTorch's default generator. Compatible target
 groups share a batch, identical feature views share the first column pass,
 and the final support layer computes only the keys and values needed by the
-query. All eight ensemble members are retained.
+query. All requested ensemble members are retained.
 
 The optimizations above run in FP32 by default. To enable selective FP16,
 pass `mixed_precision=True` when constructing the estimator or call
@@ -204,7 +208,7 @@ memory or be slower. With more than 4,096 support rows, each member
 keeps its original batches to limit the extra memory used by the K/V cache.
 The other optimizations, chunk limits and smaller-batch retries still apply.
 The group size at fit controls loading. The group size at prediction controls
-inference. CPU and other group sizes use the usual path.
+inference. Other target caps can also batch shared views on CUDA in FP32.
 
 Use a separate fitted estimator for each concurrent prediction. Overlapping
 access to one model's cache raises `RuntimeError`. CUDA inference temporarily
@@ -212,12 +216,84 @@ disables TF32 matrix multiplication for the process and restores the previous
 setting when the last active batch finishes. Other CUDA work in the same
 process can observe this temporary setting.
 
-See the [CUDA benchmark](benchmarks/inference.py) for timing and prediction sensitivity checks.
+See the [CUDA benchmark](benchmarks/inference.py) for timing and prediction sensitivity checks with the original recipe.
+
+### Feature preprocessing and ensemble size
+
+New estimators default to `preprocessing="shared"`, `ensemble_members=8`
+and `group_size=8`. **This changes predictions and can increase peak memory.**
+Use `preprocessing="selected"` with eight members to reproduce the original
+recipe. Older saved estimators without this option keep that recipe.
+
+```python
+model = LatticeMT(target_types="regression", ensemble_members=5, group_size=2)
+model.fit(X_train, y_train)
+result = model.predict_multi_target(X_query)
+model.set_params(ensemble_members=8, preprocessing="selected")
+original = model.predict_multi_target(X_query)
+```
+
+The feature views depend on support data. Target grouping and ensemble
+size are independent. Each member covers all targets once per prediction.
+
+- **Wide tables** exceed the encoded column limit (1,000 for target caps
+  1 and 2, otherwise 500). Members select up to the limit, retaining up
+  to 64 informative numeric columns in common and favoring less-used
+  columns for the remaining slots. On CUDA, blocks of up to four members
+  share one encoding. Each member reads only its own selected groups.
+- **Narrow tables** use shuffled columns and sign changes on continuous
+  features. Classification also uses robust scaling and an inverse
+  hyperbolic sine transform for a subset of views. Above 4,096 support
+  rows, eligible CUDA inputs use pairs of cyclic orders per layout.
+  Singletons use independent views. Narrow mixed tasks keep the original
+  recipe.
+- **Smooth numeric regression** can alternate between the original signal
+  and its second derivative in place of the above rules.
+
+Sharing ends after the first column pass. Use `preprocessing="adaptive"`
+to encode views independently. This is also the fallback on CPU, on
+unsupported models or after a shared encoding exceeds the memory budget.
+Changing neighboring columns or reusing a layout can affect scores.
+Check `result.metadata` for the effective settings and validate on your data.
+
+### Reproduce the public comparison
+
+Install the checkout with `python -m pip install -e .`, set
+`LATTICE_MT_TEST_CHECKPOINT` to the [checkpoint](#checkpoint) path and
+run the [benchmark](benchmarks/preprocessing.py) on CUDA. The first run
+downloads five public files, checks their SHA-256 hashes and caches them.
+Later runs can omit `--download`.
+
+```bash
+export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 NUMEXPR_NUM_THREADS=2
+python benchmarks/preprocessing.py --download
+```
+
+Each case uses the same split across modes. After one warm-up per mode,
+the script rotates their order over three trials. Times include a fresh
+fit and one complete prediction. Scores and times are medians. Memory
+is the largest peak allocation. Exact input matches in the support set
+are removed from the test set. These are example splits, not leaderboard
+scores.
+
+| Source | Task and split | Metric |
+| --- | --- | --- |
+| [Bike Sharing](https://archive.ics.uci.edu/dataset/275/bike+sharing+dataset) | First 5,000 hourly records, then 1,000. Exclude ID, date and total rentals. | RMSE for casual and registered users |
+| [Multiple Features](https://archive.ics.uci.edu/dataset/72/multiple+features) | All six feature sets, stratified 80/20 split | Multiclass log loss |
+| [UNFAIR-ToS](https://www.csie.ntu.edu.tw/~cjlin/libsvmtools/datasets/multilabel.html) | Sample 2,048 rows from the LIBSVM training file, evaluate on the test file | Mean ROC AUC over eight labels |
+| [Wine Quality](https://archive.ics.uci.edu/dataset/186/wine+quality) | Combine red and white wines, split identical input groups 80/20 | Quality RMSE and color ROC AUC |
+
+Random splits and sampling use seed 42. Use `--case bike` for one task,
+`--members 5 --group-size 2` for another configuration, or `--output DIR`
+to save per-run timings, test labels and predictions. Check the effective
+mode and reuse columns in the output. The narrow mixed task keeps the
+original preprocessing in all three modes.
 
 ### `resolve_recipe(group_size)`
 
 Returns the preset selected by `group_size`, including the checkpoint filename,
 expected SHA-256 and the grouping seeds used by the ensemble.
+The preset does not include estimator overrides.
 The preset's `common.precision` describes the FP32 default. Check
 `result.metadata` for the precision used by a particular prediction.
 
@@ -233,7 +309,7 @@ supports every setting. The grouping and preprocessing recipe change with the ca
 | `8` (default) | up to eight | Fewer, fuller groups |
 | `"all"` | every target | A single group covering all targets |
 
-Each of the eight ensemble members covers every target and partitions the
+Each ensemble member covers every target and partitions the
 targets into balanced groups up to the cap. Classification probabilities are
 aligned to the original class order before averaging, and regression outputs are
 averaged on the original target scales, so every output stays aligned with the
@@ -241,7 +317,7 @@ target order you passed to `fit`.
 
 ### Benchmark results
 
-[Table 8 of the technical report](https://arxiv.org/html/2612.02229v1#S4.SS3) reports the following results with `group_size=2`. The package defaults to `8`.
+[Table 8 of the technical report](https://arxiv.org/html/2612.02229v1#S4.SS3) reports the following results with `group_size=2`. These scores use the original recipe. For that configuration set `group_size=2`, `ensemble_members=8` and `preprocessing="selected"`.
 
 | Task | Datasets | Metric | Score |
 | --- | ---: | --- | ---: |
