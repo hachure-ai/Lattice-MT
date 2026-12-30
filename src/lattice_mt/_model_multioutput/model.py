@@ -89,6 +89,7 @@ class BatchOptions:
     unpadded: bool = False
     mixed_precision: bool = False
     fp16_rows: bool = False
+    group_positions: Tensor | None = None
 
 
 class LatticeNetwork(LatticeFourierHybridAttnResInterleave):
@@ -423,6 +424,7 @@ class LatticeNetwork(LatticeFourierHybridAttnResInterleave):
                 use_cache=False,
                 store_cache=True,
                 mgr_config=inference_config.COL_CONFIG,
+                group_positions=options.group_positions if options is not None else None,
                 cat_mask=cat_mask,
             )
         column = None if prefix is None else prefix.segment(
@@ -496,6 +498,7 @@ class LatticeNetwork(LatticeFourierHybridAttnResInterleave):
                 use_cache=True,
                 store_cache=False,
                 mgr_config=inference_config.COL_CONFIG,
+                group_positions=options.group_positions if options is not None else None,
                 cat_mask=cat_mask,
             )
         column = None if prefix is None else prefix.segment(

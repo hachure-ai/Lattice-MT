@@ -218,6 +218,22 @@ class EncodedGroupsTests(unittest.TestCase):
         self.assertFalse(oversized(6, ids, 4, 24))
         self.assertTrue(oversized(6, ids, 4, 23))
 
+    @unittest.skipUnless(os.getenv("LATTICE_MT_TEST_CHECKPOINT"), "Requires checkpoint")
+    def test_wide_ranking_uses_fitted_class_ids(self):
+        x = self.rng.normal(size=(40, 501))
+        y = np.array(["a", "b"] * 20, dtype=object)
+        y[0] = np.nan
+        model = LatticeMT(
+            target_types="classification", ensemble_members=1, device="cpu",
+            model_path=os.environ["LATTICE_MT_TEST_CHECKPOINT"],
+        ).fit(x, y)
+        result = model.predict_multi_target(x[:2])
+        classes = result.target_matrices[0].classes
+        self.assertEqual(classes[:2], ("a", "b"))
+        self.assertTrue(np.isnan(classes[2]))
+        ref = model.fit(x, model._support_.Y_support_).predict_multi_target(x[:2])
+        np.testing.assert_array_equal(result.target_matrices[0].values, ref.target_matrices[0].values)
+
     def test_narrow_mixed_stays_selected(self):
         x = self.rng.normal(size=(120, 26))
         y = np.column_stack([x[:, 1], x[:, 2] < 0])
@@ -282,14 +298,41 @@ class SharedPredictionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ensemble_members"):
             model.set_params(ensemble_members=0).predict(x[48:])
 
+    def test_within_batch_target_reuse(self):
+        x = np.random.default_rng(8123).normal(size=(80, 12))
+        model = LatticeMT(
+            target_types="regression", group_size=2, ensemble_members=1, device="cuda:0",
+            model_path=os.environ["LATTICE_MT_TEST_CHECKPOINT"],
+        ).fit(x[:72], x[:72, :4])
+        embed = model._support_.model_.col_embedder
+        with patch.object(embed, "forward_with_cache", wraps=embed.forward_with_cache) as call:
+            result = model.predict_multi_target(x[72:])
+            self.assertEqual(result.metadata["column_reuse"], "targets")
+            self.assertEqual([c.args[0].shape[0] for c in call.call_args_list], [1, 1])
+        self.assertEqual(model.predict_multi_target(x[72:], group_size=4).metadata["column_reuse"], "none")
+
+    def test_rotated_layout_survives_grid_oom(self):
+        x = np.random.default_rng(332).normal(size=(4102, 7))
+        model = LatticeMT(
+            target_types="regression", ensemble_members=3, group_size=2, device="cuda:0",
+            model_path=os.environ["LATTICE_MT_TEST_CHECKPOINT"],
+        ).fit(x[:4097], x[:4097, :2])
+        ref = model.predict_multi_target(x[4097:])
+        with patch.object(Grid, "MAX_BYTES", 0), self.assertWarnsRegex(RuntimeWarning, "restarting"):
+            actual = model.predict_multi_target(x[4097:], query_chunk_size=3)
+        self.assertEqual(ref.metadata["third"], actual.metadata["third"])
+        self.assertEqual(actual.metadata["column_reuse"], "none")
+        np.testing.assert_allclose(actual.prediction, ref.prediction, atol=1e-4, rtol=1e-4)
+
     def test_predict_and_retry_from_scratch(self):
         rng = np.random.default_rng(451)
         x = rng.normal(size=(101, 550))
+        x[:, 0] = np.arange(len(x)) % 24
         y = np.column_stack([x[:, 22], x[:, 15] > 0])
         model = LatticeMT(
             target_types=["regression", "classification"], group_size=8,
             model_path=os.environ["LATTICE_MT_TEST_CHECKPOINT"], device="cuda:0",
-            preprocessing="shared", mixed_precision=False,
+            preprocessing="shared", mixed_precision=False, categorical_indices=[0],
         ).fit(x[:86], y[:86])
         q = x[86:]
 
@@ -308,15 +351,21 @@ class SharedPredictionTests(unittest.TestCase):
         with patch.object(Grid, "MAX_BYTES", 0), self.assertWarnsRegex(RuntimeWarning, "budget"):
             with patch.object(Grid, "encode", side_effect=AssertionError("Unexpected grid allocation")):
                 planned = model.predict_multi_target(q, query_chunk_size=6)
-        self.assertEqual(planned.metadata["preprocessing"], "adaptive")
+        self.assertEqual(planned.metadata["preprocessing"], "shared")
+        self.assertEqual(planned.metadata["column_reuse"], "none")
+        self.assertEqual(planned.metadata["third"], a.metadata["third"])
+        compare(a, planned, 1e-4)
+        np.testing.assert_array_equal(a.prediction[:, 1], planned.prediction[:, 1])
+        for name, values in a.quantiles.items():
+            np.testing.assert_allclose(values, planned.quantiles[name], atol=1e-4, rtol=1e-4)
         with patch.object(Grid, "encode", side_effect=torch.cuda.OutOfMemoryError):
             with self.assertWarnsRegex(RuntimeWarning, "restarting"):
                 retried = model.predict_multi_target(q, query_chunk_size=6)
         compare(planned, retried, 0)
-        self.assertEqual(retried.metadata["preprocessing"], "adaptive")
+        self.assertEqual(retried.metadata["preprocessing"], "shared")
         compare(a, model.predict_multi_target(q, query_chunk_size=6), 0)
         model.set_params(preprocessing="adaptive")
-        compare(retried, model.predict_multi_target(q, query_chunk_size=6), 0)
+        self.assertEqual(model.predict_multi_target(q).metadata["preprocessing"], "adaptive")
 
 
 if __name__ == "__main__":

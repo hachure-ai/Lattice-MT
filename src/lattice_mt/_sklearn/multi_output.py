@@ -183,12 +183,13 @@ class LatticeMT(BaseEstimator):
                 raise
         # Drop the failed call's traceback and grids before retrying.
         warnings.warn(
-            "Insufficient column memory, restarting with adaptive inputs", RuntimeWarning, stacklevel=2
+            "Insufficient column memory, restarting with the same feature groups one member at a time",
+            RuntimeWarning, stacklevel=2,
         )
         torch.cuda.empty_cache()
-        return self._predict_views(X, spec, query_chunk_size, points_only, fast, mixed, False)
+        return self._predict_views(X, spec, query_chunk_size, points_only, fast, mixed, share, stream=True)
 
-    def _predict_views(self, X, spec, query_chunk_size, points_only, fast, mixed, share):
+    def _predict_views(self, X, spec, query_chunk_size, points_only, fast, mixed, share, *, stream=False):
         support = self._support_
         recipe, settings = spec["second"], spec["common"]
         members = int(self.ensemble_members)
@@ -198,21 +199,23 @@ class LatticeMT(BaseEstimator):
         custom, view_name = None, None
         if self.preprocessing != "selected":
             grid_limit = None
-            if share:
+            if share and not stream:
                 row = support.model_.row_interactor
                 per_column = (len(self._X_fit_) + len(X)) * row.embed_dim * 4
                 grid_limit = encoded_groups.Grid.MAX_BYTES // per_column - row.num_cls
             custom, view_name = adaptive_views(
-                features, self._X_fit_, X, self._Y_fit_,
+                # Use the fitted class IDs, including any missing category.
+                # Regression standardization preserves squared correlations.
+                features, self._X_fit_, X, support.Y_support_,
                 support.target_types_ == CLASSIFICATION_TARGET, members, recipe["threshold"],
                 share=share, grid_limit=grid_limit, missing=spec["third"]["numeric_missing_flags"],
             )
-            if isinstance(custom, encoded_groups.AdaptiveFallback):
+            if isinstance(custom, encoded_groups.StreamingFallback):
                 warnings.warn(
-                    "Column grid exceeds prediction budget, using adaptive inputs",
+                    "Column grid exceeds prediction budget, recomputing the same feature groups",
                     RuntimeWarning, stacklevel=2,
                 )
-                custom, share = custom.views, False
+                custom, stream = custom.views, True
         # Shared picks need the batched reader even for a non-G8 target cap.
         # Keep the published precision gate and the original selected path.
         fast = fast or (custom is not None and share)
@@ -241,7 +244,13 @@ class LatticeMT(BaseEstimator):
             for member, triple in zip(range(members), views, strict=True):
                 X_support, query, mask = triple
                 selection = triple if isinstance(triple, encoded_groups.Pick) else None
-                if share and custom is not None and selection is None and group_count > 1:
+                positions = None
+                if stream and selection is not None:
+                    # Slice group anchors, never raw columns. Neighbours wrap
+                    # around the pooled width, even for a single member.
+                    X_support, query, mask = selection.grid.arrays
+                    positions, selection = selection.ids, None
+                if share and not stream and custom is not None and selection is None and group_count > 1:
                     prefix = ColumnPrefix(support.model_, X_support, query, mask)
                 view = copy.copy(support)
                 view.X_support_, view.categorical_mask_ = X_support, mask
@@ -251,7 +260,7 @@ class LatticeMT(BaseEstimator):
                 orders = [tuple(map(int, order_rng.permutation(sorted(group)))) for group in groups]
                 codes = support._random_code_kwargs(member)
                 orders.sort(key=lambda o: (len(o), o))
-                yield member, [Job(view, query, order, codes, prefix, mixed, selection) for order in orders]
+                yield member, [Job(view, query, order, codes, prefix, mixed, selection, positions) for order in orders]
 
         stats = InferenceStats()
         results = predict_members(
@@ -260,7 +269,7 @@ class LatticeMT(BaseEstimator):
             fast=fast,
             points_only=fast and points_only,
             fallback=predict_member,
-            batch_size=settings["member_batch_size"],
+            batch_size=1 if stream else settings["member_batch_size"],
             query_chunk_size=query_chunk_size or len(X),
             support_chunk_size=settings["support_chunk_size"],
             max_batch_cells=settings["max_batch_cells"],

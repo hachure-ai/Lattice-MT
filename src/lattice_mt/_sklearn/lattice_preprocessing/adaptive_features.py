@@ -212,14 +212,15 @@ def adaptive_views(
     indices = _balanced_indices(d, width, members, core)
     label = f"balanced-{width}-core{len(core)}"
     if share:
-        from ..encoded_groups import AdaptiveFallback, oversized, wide_views
+        from ..encoded_groups import StreamingFallback, oversized, wide_views
 
         stride = min(4, members)
+        shared_label = f"{label}-group{(members + stride - 1) // stride}"
         # No check is needed when even a grid with the maximum number of
         # distinct member buckets fits. Do not repeat feature ranking on retry.
         if grid_limit is not None and stride * width + 3 * (2**stride - 1) > grid_limit:
             indices = list(indices)
             if oversized(d, indices, stride, grid_limit):
-                return AdaptiveFallback(_select(arrays, ids) for ids in indices), label
-        return wide_views(arrays, indices, stride), f"{label}-group{(members + stride - 1) // stride}"
+                return StreamingFallback(wide_views(arrays, indices, stride)), shared_label
+        return wide_views(arrays, indices, stride), shared_label
     return (_select(arrays, ids) for ids in indices), label

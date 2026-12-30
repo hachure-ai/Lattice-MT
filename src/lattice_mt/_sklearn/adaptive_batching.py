@@ -42,6 +42,7 @@ class Job:
     prefix: ColumnPrefix | None = None
     mixed_precision: bool = False
     selection: Pick | None = None
+    group_positions: np.ndarray | None = None
 
 
 def _compatible(j):
@@ -99,7 +100,7 @@ def predict_jobs(jobs, *, fallback, batch_size=4, query_chunk_size=256,
         except torch.cuda.OutOfMemoryError:
             if group[0].selection is not None:
                 # An unencoded slice cannot stand in for a member's token indices.
-                # Restart the complete request with the unshared recipe.
+                # Restart the request with the same anchors, one member at a time.
                 raise
             # Leave the exception handler so the traceback releases the
             # failed batch's tensors before we retry with fewer lanes.
@@ -155,12 +156,19 @@ def _batch_options(jobs, kinds, points_only):
     ):
         prefix = None
     rows, columns = e.X_support_.shape
+    positions = None
+    if first.group_positions is not None:
+        if len(jobs) != 1:
+            raise RuntimeError("Recomputed group positions require a single lane")
+        positions = torch.as_tensor(first.group_positions, device=e.device_)
+        columns = len(first.group_positions)
     # Row attention is most useful on wide, large classification inputs.
     fp16_rows = (first.mixed_precision and rows >= 4096 and columns >= 128
                  and bool((e.target_types_ == 1).any()))
     return BatchOptions(
         mixed_precision=first.mixed_precision,
         fp16_rows=fp16_rows,
+        group_positions=positions,
         # Both batch and fallback construct all-true target masks.
         unpadded=True,
         prefix=prefix,
@@ -256,7 +264,7 @@ def _run(jobs, query_chunk_size, support_chunk_size, max_batch_cells, fast=False
         stats.record(options, len(jobs[0].query), step)
         if selection is not None:
             stats.column_reuse = "members"
-        elif reused_prefix and stats.column_reuse == "none":
+        elif stats.column_reuse == "none" and (reused_prefix or (options is not None and options.share_features)):
             stats.column_reuse = "targets"
     return [
         (

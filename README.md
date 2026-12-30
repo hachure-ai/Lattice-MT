@@ -251,9 +251,13 @@ size are independent. Each member covers all targets once per prediction.
   and its second derivative in place of the above rules.
 
 Sharing ends after the first column pass. Use `preprocessing="adaptive"`
-to encode views independently. This is also the fallback on CPU, on
-unsupported models or after a shared encoding exceeds the memory budget.
-Changing neighboring columns or reusing a layout can affect scores.
+to encode views independently. CPU and unsupported models also use that
+path for the new transformations. When a CUDA grid exceeds its budget or
+runs out of memory, the estimator recomputes the same feature groups one
+member at a time. The layout stays fixed, though rounding may vary with
+batch size. In this case `preprocessing` remains `"shared"` and
+`column_reuse` is `"none"`. The value `"targets"` includes reuse within
+a batch and across batches. Changing layouts can affect scores.
 Check `result.metadata` for the effective settings and validate on your data.
 
 ### Reproduce the public comparison

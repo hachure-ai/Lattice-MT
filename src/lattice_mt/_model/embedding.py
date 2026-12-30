@@ -206,7 +206,7 @@ class ColEmbedding(nn.Module):
 
         return mapping
 
-    def feature_grouping(self, X: Tensor) -> Tensor:
+    def feature_grouping(self, X: Tensor, positions: Optional[Tensor] = None) -> Tensor:
         """Group features into fixed-size groups.
 
         Parameters
@@ -216,6 +216,8 @@ class ColEmbedding(nn.Module):
              - B is the number of tables
              - T is the number of samples (rows)
              - H is the number of features (columns)
+        positions : Tensor, optional
+            Indices of circular groups to emit, in the requested order.
 
         Returns
         -------
@@ -233,7 +235,7 @@ class ColEmbedding(nn.Module):
 
         if mode == "same":
             # Group through circular permutation
-            idxs = torch.arange(H, dtype=torch.long, device=X.device)
+            idxs = torch.arange(H, dtype=torch.long, device=X.device) if positions is None else positions
             X = torch.stack([X[:, :, (idxs + 2**i) % H] for i in range(size)], dim=-1)
         else:
             # Group through padding and reshaping
@@ -290,11 +292,11 @@ class ColEmbedding(nn.Module):
         """
         return self._ecdf_apply(X, self._ecdf_stats(X[:, :train_size]))
 
-    def _group_categorical_mask(self, cat_mask: Optional[Tensor]) -> Optional[Tensor]:
+    def _group_categorical_mask(self, cat_mask: Optional[Tensor], positions: Optional[Tensor] = None) -> Optional[Tensor]:
         """Apply feature grouping and class-token padding to a category mask."""
         if cat_mask is None:
             return None
-        grouped = self.feature_grouping(cat_mask.unsqueeze(1)).squeeze(1)
+        grouped = self.feature_grouping(cat_mask.unsqueeze(1), positions).squeeze(1)
         if self.reserve_cls_tokens > 0:
             grouped = F.pad(
                 grouped,
@@ -879,6 +881,7 @@ class ColEmbedding(nn.Module):
         store_cache: bool = True,
         mgr_config: MgrConfig = None,
         cat_mask: Optional[Tensor] = None,
+        group_positions: Optional[Tensor] = None,
     ) -> Tensor:
         """Transform input table into embeddings with KV caching support.
 
@@ -903,6 +906,10 @@ class ColEmbedding(nn.Module):
         mgr_config : MgrConfig, default=None
             Configuration for InferenceManager. If None, uses the default
             COL_CONFIG from InferenceConfig.
+
+        group_positions : Tensor, optional
+            Circular group anchors for a single member recomputed without
+            the shared grid. Keep the original input width for wraparound.
 
         Returns
         -------
@@ -952,9 +959,9 @@ class ColEmbedding(nn.Module):
             ecdf_rank = self._ecdf_apply(ecdf_X, stats)
 
         if self.feature_group:
-            X = self.feature_grouping(X)  # (B, T, G, group_size)
+            X = self.feature_grouping(X, group_positions)  # (B, T, G, group_size)
             if ecdf_rank is not None:
-                ecdf_rank = self.feature_grouping(ecdf_rank)  # (B, T, G, group_size)
+                ecdf_rank = self.feature_grouping(ecdf_rank, group_positions)  # (B, T, G, group_size)
             if self.reserve_cls_tokens > 0:
                 X = F.pad(X, (0, 0, self.reserve_cls_tokens, 0), value=-100.0)
                 if ecdf_rank is not None:
@@ -962,7 +969,7 @@ class ColEmbedding(nn.Module):
             features = X.transpose(1, 2)  # (B, G+C, T, group_size)
             if ecdf_rank is not None:
                 ecdf_rank = ecdf_rank.transpose(1, 2)  # (B, G+C, T, group_size)
-            embedded_cat_mask = self._group_categorical_mask(cat_mask)
+            embedded_cat_mask = self._group_categorical_mask(cat_mask, group_positions)
         else:
             if self.reserve_cls_tokens > 0:
                 X = F.pad(X, (self.reserve_cls_tokens, 0), value=-100.0)

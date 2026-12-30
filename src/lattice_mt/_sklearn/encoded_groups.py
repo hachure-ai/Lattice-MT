@@ -72,8 +72,8 @@ class Grid:
             self.test[:, start:start + step].copy_(first(q[start:start + step], False))
 
 
-class AdaptiveFallback:
-    """A complete unshared plan for a grid known to exceed the hard limit."""
+class StreamingFallback:
+    """Recompute the same member layouts without storing an encoded grid."""
 
     def __init__(self, views):
         self.views = views
